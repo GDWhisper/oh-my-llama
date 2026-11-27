@@ -599,9 +599,10 @@ export function VersionsView({
         open={removeTarget !== null && !removeTarget.managed}
         title={t('versions.removeTitle')}
         message={t('versions.removeBody', { name: removeTarget?.name ?? '' })}
-        confirmText={t('versions.removeRecord')}
+        confirmText={removing ? t('versions.removing') : t('versions.removeRecord')}
         cancelText={t('common.cancel')}
         danger
+        busy={removing}
         onConfirm={() => void handleRemove()}
         onCancel={() => {
           if (!removing) setRemoveTarget(null);

@@ -11,6 +11,8 @@ interface ConfirmDialogProps {
   cancelText?: string;
   // 确认按钮是否为危险操作（红色实心），用于「清空/删除」等不可逆动作。
   danger?: boolean;
+  // 异步确认执行中锁定操作与关闭，防止重复提交。
+  busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -26,6 +28,7 @@ export function ConfirmDialog({
   confirmText,
   cancelText,
   danger = false,
+  busy = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -33,16 +36,21 @@ export function ConfirmDialog({
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCancel();
+      if (event.key === 'Escape' && !busy) onCancel();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, onCancel]);
+  }, [open, busy, onCancel]);
 
   if (!open) return null;
 
   return (
-    <div className="modal-overlay" onClick={onCancel}>
+    <div
+      className="modal-overlay"
+      onClick={() => {
+        if (!busy) onCancel();
+      }}
+    >
       <div
         className="modal"
         role="dialog"
@@ -53,10 +61,15 @@ export function ConfirmDialog({
         <div className="modal-title">{title}</div>
         <div className="modal-body">{message}</div>
         <div className="modal-actions">
-          <Button variant="secondary" type="button" onClick={onCancel}>
+          <Button variant="secondary" type="button" disabled={busy} onClick={onCancel}>
             {cancelText ?? t('common.cancel')}
           </Button>
-          <Button variant={danger ? 'danger' : 'primary'} type="button" onClick={onConfirm}>
+          <Button
+            variant={danger ? 'danger' : 'primary'}
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+          >
             {confirmText ?? t('common.confirm')}
           </Button>
         </div>

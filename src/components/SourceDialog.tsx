@@ -55,6 +55,17 @@ function assetStem(name: string): string {
   return name.replace(/\.(zip|tar\.gz|tgz|tar\.xz|7z)$/i, '');
 }
 
+// 匹配安装目录名：精确匹配安装包 stem 或 unique_dir 追加的数字后缀（-2、-3…），
+// 避免用 substring includes 把 `...-cpu-x64` 误判成 `...-cpu-x64-avx2` 已安装。
+function matchesAssetFolder(folder: string, stem: string): boolean {
+  const lower = folder.toLowerCase();
+  const cleanStem = stem.toLowerCase();
+  if (!cleanStem) return false;
+  if (lower === cleanStem) return true;
+  if (!lower.startsWith(`${cleanStem}-`)) return false;
+  return /^\d+$/.test(lower.slice(cleanStem.length + 1));
+}
+
 function pickDefaultAsset(assets: SourceAsset[]): string {
   return assets.find((asset) => asset.recommended)?.name ?? assets[0]?.name ?? '';
 }
@@ -231,12 +242,12 @@ export function SourceDialog({
 
   const isAssetInstalled = (asset: SourceAsset): boolean => {
     if (!currentSource || !selectedRelease) return false;
-    const stem = assetStem(asset.name).toLowerCase();
+    const stem = assetStem(asset.name);
     return runtimes.some(
       (rt) =>
         rt.source?.repo === currentSource.repo &&
         rt.source?.tag === selectedRelease.tag &&
-        (rt.source?.url === asset.url || fileBaseName(rt.root).toLowerCase().includes(stem)),
+        (rt.source?.url === asset.url || matchesAssetFolder(fileBaseName(rt.root), stem)),
     );
   };
 
