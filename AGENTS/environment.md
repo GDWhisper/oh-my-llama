@@ -43,9 +43,13 @@ powershell scripts/dev-server.ps1 -Action start|stop|restart   # 三个动作三
 |---|---|---|
 | `configs.toml` | 全部命名配置与当前激活项（`src-tauri/src/lib.rs:996`） | 启动参数不对、配置丢失 |
 | `settings.json` | 应用设置（`src-tauri/src/lib.rs:283`） | 设置项不生效、重启后复位 |
+| `runtimes.json` | 版本管理登记表：官方构建与 fork 的目录、启动程序、探测结果 | 版本列表为空、条目丢失、探测不到版本号 |
 | `logs/` | llama-server 运行日志 | 模型加载失败、进程退出、参数不生效 |
 
 - `logs/` 每次成功拉起 llama-server 新建一个 `llama-server_<时间戳>.log`，只保留最新 20 份；「清空日志」只清面板缓冲，不动文件（`src-tauri/src/lib.rs:2130`）。
+- `runtimes.json` 只用「版本」页读写；登记的引用型目录里不写任何文件（用户自编译的目录不可污染），`managed=true` 标记由本应用下载解压的目录。
+- 首次读取旧清单时按路径里的 `llama` / `llama.cpp` 目录段把 `custom` 条目归为官方（只执行一次）；卡片上的分类下拉可随时改，改过后不再自动归类。
+- `%LOCALAPPDATA%/OhMyLlama/runtimes/<资产名>/` 是「下载版本」的默认落点（父目录可在弹窗里改）；每个 zip 解压成独立子目录。来源清单内置在 `src-tauri/src/sources.rs`，下载只读 `api.github.com` 与 `github.com/<repo>/releases/download/`；网络失败不动已登记条目。
 - `settings.json` 整体读-改-写落盘——见根文件『硬性规则』第 8 条。
 - 首次升级时，exe 旁边的旧 `config.toml` / `config/llama-config.toml` 会迁移成一条命名配置（`src-tauri/src/lib.rs:1020`）；平时这两个文件不参与运行。
 
