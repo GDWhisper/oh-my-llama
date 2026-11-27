@@ -1,24 +1,34 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n, type MessageKey } from '../i18n';
 import { listenGuarded } from '../lib/listenGuarded';
+import { fileBaseName, formatBytes } from '../lib/runtimeUtils';
 import { Button } from './Button';
 import { KindBadge } from './KindBadge';
+import type { ToastTone } from './Toast';
 import type {
+  InstallRuntimeResult,
   RuntimeInstallProgress,
   RuntimeSourcesView,
   RuntimeView,
+  SourceAsset,
   SourceRelease,
 } from '../types';
 
 interface Props {
   open: boolean;
+  runtimes: RuntimeView[];
   onClose: () => void;
   onInstalled: () => void;
   onPickExisting: () => void;
-  showToast: (message: string) => void;
+  showToast: (message: string, tone?: ToastTone) => void;
 }
+
+type BackendGroup = 'CUDA' | 'Vulkan' | 'ROCm' | 'SYCL' | 'CPU' | 'Other';
+
+const DEFAULT_GROUP_ORDER: BackendGroup[] = ['CUDA', 'Vulkan', 'ROCm', 'SYCL', 'CPU', 'Other'];
 
 const SOURCE_NOTES: Record<string, MessageKey> = {
   official: 'source.note.official',
@@ -27,22 +37,40 @@ const SOURCE_NOTES: Record<string, MessageKey> = {
   ik: 'source.note.ik',
 };
 
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1024 ** 2) return `${Math.round(bytes / 1024 ** 2)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
 function formatDate(value: string): string {
   return value ? value.slice(0, 10) : '';
 }
 
+function classifyBackendGroup(backend: string): BackendGroup {
+  const b = backend.trim().toLowerCase();
+  if (b.includes('cuda')) return 'CUDA';
+  if (b.includes('vulkan')) return 'Vulkan';
+  if (b.includes('rocm') || b.includes('hip')) return 'ROCm';
+  if (b.includes('sycl')) return 'SYCL';
+  if (b.includes('cpu')) return 'CPU';
+  return 'Other';
+}
+
+function assetStem(name: string): string {
+  return name.replace(/\.(zip|tar\.gz|tgz|tar\.xz|7z)$/i, '');
+}
+
+function pickDefaultAsset(assets: SourceAsset[]): string {
+  return assets.find((asset) => asset.recommended)?.name ?? assets[0]?.name ?? '';
+}
+
 /**
- * 从内置来源下载 llama.cpp / fork：选来源 → 选 release 与资产 → 选父目录 →
- * 下载解压并自动登记。下载进度由后端 runtime-install://progress 事件推送。
- * 已经装好的用户走同一个弹窗底部的「选择已安装目录」回到登记流程。
+ * 从内置来源下载 llama.cpp / fork：展示本机 GPU 推荐后端、按后端分组展示安装包、
+ * 透出两步透明进度（含 cudart），并在失败时区分拉取失败与安装失败精准重试。
  */
-export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showToast }: Props) {
+export function SourceDialog({
+  open,
+  runtimes,
+  onClose,
+  onInstalled,
+  onPickExisting,
+  showToast,
+}: Props) {
   const { t } = useI18n();
   const [view, setView] = useState<RuntimeSourcesView | null>(null);
   const [sourceId, setSourceId] = useState('');
@@ -56,6 +84,7 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<RuntimeInstallProgress | null>(null);
   const [error, setError] = useState('');
+  const [errorKind, setErrorKind] = useState<'sources' | 'releases' | 'install' | null>(null);
   const [reload, setReload] = useState(0);
   const [sourcesReload, setSourcesReload] = useState(0);
 
@@ -73,6 +102,7 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
     setCancelling(false);
     setProgress(null);
     setError('');
+    setErrorKind(null);
     setLoadingSources(true);
     invoke<RuntimeSourcesView>('list_runtime_sources')
       .then((result) => {
@@ -82,7 +112,10 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
         setSourceId(result.sources[0]?.id ?? '');
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) {
+          setError(String(err));
+          setErrorKind('sources');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSources(false);
@@ -92,7 +125,7 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
     };
   }, [open, sourcesReload]);
 
-  // 来源切换 → 拉最近 release；默认选第一个 release 的第一个资产。
+  // 来源切换 → 拉最近 release；优先选中推荐安装包。
   useEffect(() => {
     if (!open || !sourceId) return;
     let cancelled = false;
@@ -101,6 +134,7 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
     setTag('');
     setAssetName('');
     setError('');
+    setErrorKind(null);
     invoke<SourceRelease[]>('list_source_releases', { sourceId })
       .then((list) => {
         if (cancelled) return;
@@ -108,11 +142,14 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
         const first = list[0];
         if (first) {
           setTag(first.tag);
-          setAssetName(first.assets[0]?.name ?? '');
+          setAssetName(pickDefaultAsset(first.assets));
         }
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled) {
+          setError(String(err));
+          setErrorKind('releases');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingReleases(false);
@@ -149,27 +186,87 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
     return () => window.removeEventListener('keydown', onKey);
   }, [open, installing, onClose]);
 
+  const currentSource = useMemo(
+    () => view?.sources.find((s) => s.id === sourceId) ?? null,
+    [view, sourceId],
+  );
+
+  const selectedRelease = useMemo(
+    () => releases.find((release) => release.tag === tag) ?? null,
+    [releases, tag],
+  );
+
+  const selectedAsset = useMemo(
+    () => selectedRelease?.assets.find((asset) => asset.name === assetName) ?? null,
+    [selectedRelease, assetName],
+  );
+
+  // 按计算后端分组：本机推荐后端排在最前，其余依 CUDA / Vulkan / ROCm / SYCL / CPU / Other。
+  const groupedAssets = useMemo(() => {
+    const assets = selectedRelease?.assets ?? [];
+    const buckets = new Map<BackendGroup, SourceAsset[]>();
+    for (const asset of assets) {
+      const group = classifyBackendGroup(asset.backend);
+      const list = buckets.get(group) ?? [];
+      list.push(asset);
+      buckets.set(group, list);
+    }
+    const recommendedGroups = (view?.recommended_backends ?? []).map((b) =>
+      classifyBackendGroup(b),
+    );
+    const orderedKeys: BackendGroup[] = [
+      ...recommendedGroups.filter((g, i) => recommendedGroups.indexOf(g) === i),
+      ...DEFAULT_GROUP_ORDER.filter((g) => !recommendedGroups.includes(g)),
+    ];
+    return orderedKeys
+      .filter((key) => (buckets.get(key)?.length ?? 0) > 0)
+      .map((key) => ({
+        group: key,
+        label: key === 'Other' ? t('source.group.other') : key,
+        assets: buckets.get(key) ?? [],
+      }));
+  }, [selectedRelease, view, t]);
+
   if (!open) return null;
 
-  const selectedRelease = releases.find((release) => release.tag === tag) ?? null;
-  const selectedAsset = selectedRelease?.assets.find((asset) => asset.name === assetName) ?? null;
+  const isAssetInstalled = (asset: SourceAsset): boolean => {
+    if (!currentSource || !selectedRelease) return false;
+    const stem = assetStem(asset.name).toLowerCase();
+    return runtimes.some(
+      (rt) =>
+        rt.source?.repo === currentSource.repo &&
+        rt.source?.tag === selectedRelease.tag &&
+        (rt.source?.url === asset.url || fileBaseName(rt.root).toLowerCase().includes(stem)),
+    );
+  };
+
   const percent =
     progress && progress.total > 0 ? Math.min(100, (progress.received / progress.total) * 100) : 0;
   const barClass =
     progress?.phase === 'download' && progress.total > 0
       ? 'progress-bar'
       : 'progress-bar progress-bar--indeterminate';
+  const stepPrefix =
+    progress && progress.steps > 1
+      ? `${t('source.stepPrefix', { step: progress.step, steps: progress.steps })} · `
+      : '';
   const phaseLabel =
     progress?.phase === 'extract'
-      ? t('source.phase.extract')
+      ? `${stepPrefix}${t('source.phase.extract')}`
       : progress?.phase === 'download'
-        ? `${t('source.phase.download')} ${percent.toFixed(0)}%`
-        : t('source.installing');
+        ? progress.total > 0
+          ? `${stepPrefix}${t('source.phase.download')} ${percent.toFixed(0)}%`
+          : `${stepPrefix}${t('source.phase.preparing')}`
+        : t('source.preparing');
 
   const changeRelease = (next: string) => {
     setTag(next);
     const release = releases.find((item) => item.tag === next);
-    setAssetName(release?.assets[0]?.name ?? '');
+    setAssetName(release ? pickDefaultAsset(release.assets) : '');
+    if (errorKind === 'install') {
+      setError('');
+      setErrorKind(null);
+    }
   };
 
   const pickDir = async () => {
@@ -189,20 +286,33 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
   const install = async () => {
     if (!sourceId || !tag || !assetName || !parentDir) return;
     setInstalling(true);
+    setCancelling(false);
     setProgress(null);
     setError('');
+    setErrorKind(null);
     try {
-      const added = await invoke<RuntimeView>('install_runtime', {
+      const result = await invoke<InstallRuntimeResult>('install_runtime', {
         sourceId,
         tag,
         assetName,
         parentDir,
       });
-      showToast(t('versions.downloaded', { name: added.name }));
+      if (result.warning) {
+        showToast(
+          t('versions.downloadedWithWarning', {
+            name: result.runtime.name,
+            warning: result.warning,
+          }),
+          'info',
+        );
+      } else {
+        showToast(t('versions.downloaded', { name: result.runtime.name }), 'success');
+      }
       onInstalled();
       onClose();
     } catch (err) {
       setError(String(err));
+      setErrorKind('install');
     } finally {
       setInstalling(false);
       setCancelling(false);
@@ -215,8 +325,30 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
       await invoke('cancel_runtime_install');
     } catch (err) {
       setError(String(err));
+      setErrorKind('install');
+      setCancelling(false);
     }
   };
+
+  const handleRetry = () => {
+    if (errorKind === 'install') {
+      void install();
+    } else if (errorKind === 'sources') {
+      setSourcesReload((value) => value + 1);
+    } else {
+      setReload((value) => value + 1);
+    }
+  };
+
+  const releaseUrl =
+    currentSource && selectedRelease
+      ? `https://github.com/${currentSource.repo}/releases/tag/${encodeURIComponent(selectedRelease.tag)}`
+      : '';
+  const showCudaNote =
+    !!selectedAsset &&
+    (selectedAsset.extra_size > 0 ||
+      selectedAsset.backend.toLowerCase().includes('cuda') ||
+      selectedAsset.name.toLowerCase().includes('cuda'));
 
   return (
     <div className="modal-overlay" onClick={close}>
@@ -227,11 +359,51 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
         aria-label={t('source.title')}
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="modal-title">{t('source.title')}</div>
+        <div className="modal-title">
+          {t('source.title')}
+          <button
+            type="button"
+            className="modal-close"
+            aria-label={t('common.close')}
+            disabled={installing}
+            onClick={close}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+              <path
+                d="M4 4l8 8M12 4l-8 8"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                fill="none"
+              />
+            </svg>
+          </button>
+        </div>
+
         <div className="modal-body source-form">
           <p className="modal-hint">{t('source.hint')}</p>
 
-          {loadingSources && <div className="runtime-note">{t('app.loading')}</div>}
+          {loadingSources && <div className="runtime-note">{t('source.loadingSources')}</div>}
+
+          {view && (view.gpu_summary || view.recommended_backends.length > 0) && (
+            <div className="source-gpu-banner">
+              <div className="source-gpu-head">
+                <span>
+                  {t('source.gpuDetected', {
+                    gpu: view.gpu_summary || t('source.gpuUnknown'),
+                  })}
+                </span>
+                {view.recommended_backends.length > 0 && (
+                  <span className="source-gpu-rec">
+                    {t('source.gpuRecommend', {
+                      backends: view.recommended_backends.join(' / '),
+                    })}
+                  </span>
+                )}
+              </div>
+              <div className="source-gpu-guide">{t('source.backendGuide')}</div>
+            </div>
+          )}
 
           {view && view.sources.length > 0 && (
             <div className="source-section">
@@ -281,55 +453,104 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
                   {releases.map((release) => (
                     <option key={release.tag} value={release.tag}>
                       {release.tag}
+                      {release.name && release.name !== release.tag ? ` — ${release.name}` : ''}
                       {release.prerelease ? ` · ${t('source.prerelease')}` : ''}
                       {release.published_at ? ` · ${formatDate(release.published_at)}` : ''}
                     </option>
                   ))}
                 </select>
+                {selectedRelease && (
+                  <div className="source-release-meta">
+                    <span className="source-hint">
+                      {[
+                        selectedRelease.name || selectedRelease.tag,
+                        formatDate(selectedRelease.published_at),
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                    {releaseUrl && (
+                      <button
+                        type="button"
+                        className="source-link"
+                        onClick={() => void openUrl(releaseUrl).catch(() => {})}
+                      >
+                        {t('source.viewReleaseNotes')}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="source-section">
                 <div className="source-section-label">{t('source.asset')}</div>
                 <div className="source-assets">
-                  {selectedRelease?.assets.map((asset) => (
-                    <label
-                      key={asset.name}
-                      className={`source-asset${asset.name === assetName ? ' active' : ''}`}
-                    >
-                      <input
-                        type="radio"
-                        name="source-asset"
-                        checked={asset.name === assetName}
-                        disabled={installing}
-                        onChange={() => setAssetName(asset.name)}
-                      />
-                      <span className="source-asset-main">
-                        <span className="source-asset-label">
-                          {asset.label}
-                          {asset.recommended && (
-                            <span className="source-badge">{t('source.recommended')}</span>
-                          )}
-                        </span>
-                        <span className="source-asset-name" title={asset.name}>
-                          {asset.name}
-                        </span>
-                      </span>
-                      <span className="source-asset-size">{formatSize(asset.size)}</span>
-                    </label>
+                  {groupedAssets.map((group) => (
+                    <div key={group.group} className="source-asset-group">
+                      <div className="source-asset-group-title">{group.label}</div>
+                      {group.assets.map((asset) => {
+                        const installed = isAssetInstalled(asset);
+                        const labelText =
+                          !asset.label || asset.label === 'generic'
+                            ? t('source.generic')
+                            : asset.label;
+                        return (
+                          <label
+                            key={asset.name}
+                            className={`source-asset${asset.name === assetName ? ' active' : ''}`}
+                          >
+                            <input
+                              type="radio"
+                              name="source-asset"
+                              checked={asset.name === assetName}
+                              disabled={installing}
+                              onChange={() => {
+                                setAssetName(asset.name);
+                                if (errorKind === 'install') {
+                                  setError('');
+                                  setErrorKind(null);
+                                }
+                              }}
+                            />
+                            <span className="source-asset-main">
+                              <span className="source-asset-label">
+                                {labelText}
+                                {asset.recommended && (
+                                  <span className="source-badge">{t('source.recommended')}</span>
+                                )}
+                                {installed && (
+                                  <span className="source-badge source-badge--installed">
+                                    {t('source.installedBadge')}
+                                  </span>
+                                )}
+                              </span>
+                              <span className="source-asset-name" title={asset.name}>
+                                {asset.name}
+                              </span>
+                            </span>
+                            <span className="source-asset-size-col">
+                              <span className="source-asset-size">{formatBytes(asset.size)}</span>
+                              {asset.extra_size > 0 && (
+                                <span className="source-asset-extra">
+                                  {t('source.extraSize', { size: formatBytes(asset.extra_size) })}
+                                </span>
+                              )}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   ))}
                 </div>
-                {selectedRelease?.assets.some((asset) =>
-                  asset.name.toLowerCase().includes('cpu'),
-                ) && <p className="source-hint">{t('source.assetHint')}</p>}
-                {selectedAsset?.name.toLowerCase().includes('cuda') && (
-                  <p className="source-hint">{t('source.cudaNote')}</p>
-                )}
+                {showCudaNote && <p className="source-hint">{t('source.cudaNote')}</p>}
               </div>
 
               <div className="source-section">
                 <div className="source-section-label">{t('source.installDir')}</div>
                 <div className="runtime-dir-row">
-                  <code className="runtime-dir">{parentDir || t('runtimeDialog.noDir')}</code>
+                  <code className="runtime-dir" title={parentDir || undefined}>
+                    {parentDir || t('runtimeDialog.noDir')}
+                  </code>
                   <Button variant="secondary" type="button" disabled={installing} onClick={pickDir}>
                     {t('source.changeDir')}
                   </Button>
@@ -343,14 +564,7 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
             <div className="runtime-scan-warn">
               {error}{' '}
               {!installing && (
-                <button
-                  type="button"
-                  className="source-link"
-                  onClick={() => {
-                    if (!view) setSourcesReload((value) => value + 1);
-                    else setReload((value) => value + 1);
-                  }}
-                >
+                <button type="button" className="source-link" onClick={handleRetry}>
                   {t('source.retry')}
                 </button>
               )}
@@ -361,16 +575,27 @@ export function SourceDialog({ open, onClose, onInstalled, onPickExisting, showT
             <div className="source-progress">
               <div className="source-progress-label">
                 <span>{phaseLabel}</span>
-                {progress && progress.total > 0 && (
+                {progress && (progress.total > 0 || progress.received > 0) && (
                   <span>
-                    {formatSize(progress.received)} / {formatSize(progress.total)}
+                    {progress.total > 0
+                      ? `${formatBytes(progress.received)} / ${formatBytes(progress.total)}`
+                      : formatBytes(progress.received)}
                   </span>
                 )}
               </div>
+              {progress?.asset && (
+                <div className="source-progress-asset" title={progress.asset}>
+                  {progress.asset}
+                </div>
+              )}
               <div className="progress">
                 <div
                   className={barClass}
-                  style={progress?.total ? { width: `${percent}%` } : undefined}
+                  style={
+                    progress?.phase === 'download' && progress.total > 0
+                      ? { width: `${percent}%` }
+                      : undefined
+                  }
                 />
               </div>
               <div className="source-busy">{t('source.busy')}</div>

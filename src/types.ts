@@ -60,6 +60,8 @@ export interface ServerStatus {
   port: number;
   host: string;
   url: string;
+  // 本应用当前拉起的启动程序路径（未运行/外部服务为空串），用于对比运行中版本与当前配置。
+  exe_path: string;
 }
 
 // 多配置管理：默认配置（只读模板）+ 命名配置库 + 当前选中名。
@@ -210,6 +212,7 @@ export interface RuntimeDetect {
   candidates: string[];
   auto: string | null;
   probe: RuntimeProbe | null;
+  backend: string;
 }
 
 // 内置下载来源（官方 + 社区分支）。id 与后端 sources.rs 的 SOURCES 对齐。
@@ -225,14 +228,17 @@ export interface RuntimeSourcesView {
   sources: RuntimeSourceInfo[];
   // 默认安装父目录：%LOCALAPPDATA%/OhMyLlama/runtimes
   install_root: string;
+  recommended_backends: string[];
+  gpu_summary: string;
 }
 
 // 某个 release 下按当前平台过滤后的安装包。
 export interface SourceAsset {
   name: string;
-  // 面向用户的后端标签（CPU / CUDA 12.4 / Vulkan / ROCm gfx110X）
+  // 面向用户的后端标签（CPU / CUDA 12.4 / Vulkan / ROCm gfx110X；通用包为空串）
   label: string;
   size: number;
+  extra_size: number;
   url: string;
   backend: string;
   recommended: boolean;
@@ -254,4 +260,11 @@ export interface RuntimeInstallProgress {
   phase: string;
   received: number;
   total: number;
+  step: number;
+  steps: number;
+}
+
+export interface InstallRuntimeResult {
+  runtime: RuntimeView;
+  warning: string;
 }

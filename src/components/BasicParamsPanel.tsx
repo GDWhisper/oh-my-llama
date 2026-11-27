@@ -1,8 +1,10 @@
+import { useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { PathCandidate, ServerConfig } from '../types';
+import type { PathCandidate, RuntimeView, ServerConfig } from '../types';
 import { modelBasename } from '../lib/advanced';
+import { pathKey } from '../lib/runtimeUtils';
 import { useI18n } from '../i18n';
-import { PathField } from './PathField';
+import { PathField, type PathSuggestion } from './PathField';
 import { ModelSelect } from './ModelSelect';
 
 interface Props {
@@ -12,6 +14,9 @@ interface Props {
   // llama-server 路径候选（后端合并「最近使用」与「各命名配置里用过的路径」）
   serverCandidates: PathCandidate[];
   onForgetServerPath: (path: string) => void;
+  // 已登记版本列表：优先合并进 llama-server 路径候选并附带名称与后端提示。
+  runtimes: RuntimeView[];
+  onOpenVersions: () => void;
   // 模型目录候选：与 llama-server 路径候选同款机制（最近使用 + 命名配置兜底 + 可遗忘）
   modelDirCandidates: PathCandidate[];
   onForgetModelDir: (path: string) => void;
@@ -27,6 +32,8 @@ export function BasicParamsPanel({
   models,
   serverCandidates,
   onForgetServerPath,
+  runtimes,
+  onOpenVersions,
   modelDirCandidates,
   onForgetModelDir,
   onChange,
@@ -38,6 +45,34 @@ export function BasicParamsPanel({
   ];
   const dirSet = !!config.model_dir.trim();
   const selectedBasename = config.model ? modelBasename(config.model) : '';
+
+  // 合并「已登记版本」与「历史路径」：同一可执行路径按 pathKey 去重，已登记版本优先展示在顶部。
+  const mergedServerSuggestions = useMemo<PathSuggestion[]>(() => {
+    const seen = new Set<string>();
+    const list: PathSuggestion[] = [];
+    const registeredBadge = t('basic.runtimeRegisteredBadge');
+    for (const rt of runtimes) {
+      const exe = rt.exe_path.trim();
+      if (rt.missing || !exe) continue;
+      const key = pathKey(exe);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({
+        path: exe,
+        used_by_config: true,
+        removable: false,
+        label: rt.name,
+        badge: rt.backend ? `${registeredBadge} · ${rt.backend}` : registeredBadge,
+      });
+    }
+    for (const cand of serverCandidates) {
+      const key = pathKey(cand.path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      list.push({ ...cand, removable: true });
+    }
+    return list;
+  }, [runtimes, serverCandidates, t]);
 
   // 选择模型目录：重置已选模型（旧路径在新目录下大概率失效）。
   const handleDirChange = (dir: string) => {
@@ -64,9 +99,11 @@ export function BasicParamsPanel({
           label={t('basic.serverPath')}
           value={config.llama_server_path}
           filters={serverFilters}
-          suggestions={serverCandidates}
+          suggestions={mergedServerSuggestions}
           onRemoveSuggestion={onForgetServerPath}
           onChange={(value) => onChange({ ...config, llama_server_path: value })}
+          actionLabel={t('basic.manageVersions')}
+          onAction={onOpenVersions}
         />
         <PathField
           label={t('basic.modelDir')}
@@ -104,6 +141,14 @@ export function BasicParamsPanel({
           />
         </div>
       </div>
+      {!config.llama_server_path.trim() && (
+        <div className="basic-runtime-tip">
+          <span>{t('basic.serverPathEmptyHint')}</span>
+          <button type="button" className="source-link" onClick={onOpenVersions}>
+            {t('basic.serverPathEmptyLink')}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

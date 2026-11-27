@@ -1,83 +1,217 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n, type MessageKey } from '../i18n';
-import { useRuntimes } from '../hooks/useRuntimes';
+import type { useRuntimes } from '../hooks/useRuntimes';
+import { formatBytes, meaningfulFolderName, parentDirOf, pathKey } from '../lib/runtimeUtils';
+import { serverStatusState } from '../lib/statusState';
 import { Button } from './Button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { KindBadge } from './KindBadge';
 import { RuntimeDialog } from './RuntimeDialog';
 import { SourceDialog } from './SourceDialog';
-import type { RuntimeView, ServerConfig } from '../types';
+import type { ToastTone } from './Toast';
+import type { RuntimeView, ServerConfig, ServerStatus } from '../types';
 
-type Filter = 'all' | 'official' | 'fork';
+type Filter = 'all' | 'official' | 'fork' | 'custom';
+type RuntimesHook = ReturnType<typeof useRuntimes>;
 
 interface Props {
   config: ServerConfig;
-  onApply: (exePath: string) => void;
-  showToast: (message: string) => void;
+  activeName: string;
+  isDirty: boolean;
+  status: ServerStatus | null;
+  unresponsive: boolean;
+  saving: boolean;
+  runtimesState: RuntimesHook;
+  onApply: (exePath: string) => Promise<void>;
+  onConfigsMigrated: (updatedNames: string[], toExePath: string) => Promise<void>;
+  onGoRun: () => void;
+  showToast: (message: string, tone?: ToastTone) => void;
 }
 
 const FILTERS: Array<{ key: Filter; label: MessageKey }> = [
   { key: 'all', label: 'versions.filterAll' },
   { key: 'official', label: 'versions.filterOfficial' },
   { key: 'fork', label: 'versions.filterFork' },
+  { key: 'custom', label: 'versions.filterCustom' },
 ];
 
-// 官方固定排在最前，其次分支，最后自定义；同类按名称排。
-const KIND_ORDER: Record<string, number> = { official: 0, fork: 1, custom: 2 };
-
-function pathKey(path: string): string {
-  return path.trim().replace(/\\/g, '/').toLowerCase();
-}
-
 /**
- * 版本管理视图：官方构建与各类 fork 共用一个登记表。
- * 「应用」只改 live 配置里的启动程序路径，落盘仍走用户显式的保存动作。
+ * 版本管理视图：官方构建与各类 fork / 自定义构建共用同一份登记表。
+ * 与运行页共享 useRuntimes() 状态：
+ * - 命名配置下点击「应用并保存」即时写回 configs.toml；默认配置只读，写入编辑区并提示另存。
+ * - 支持编辑/重定位、按占用情况一键迁移配置、卸载（含磁盘占用计算与删目录可选项）。
  */
-export function VersionsView({ config, onApply, showToast }: Props) {
+export function VersionsView({
+  config,
+  activeName,
+  isDirty,
+  status,
+  unresponsive,
+  saving,
+  runtimesState,
+  onApply,
+  onConfigsMigrated,
+  onGoRun,
+  showToast,
+}: Props) {
   const { t } = useI18n();
-  const { runtimes, loading, error, refresh, detect, probeExe, add, remove, probe, setKind } =
-    useRuntimes();
+  const {
+    runtimes,
+    loading,
+    error,
+    refresh,
+    detect,
+    probeExe,
+    add,
+    update,
+    getDiskUsage,
+    remove,
+    probe,
+    setKind,
+    migrateConfigs,
+  } = runtimesState;
+
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [editingRuntime, setEditingRuntime] = useState<RuntimeView | null>(null);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
+
   const [removeTarget, setRemoveTarget] = useState<RuntimeView | null>(null);
+  const [deleteFiles, setDeleteFiles] = useState(true);
+  const [diskUsage, setDiskUsage] = useState<number | null>(null);
+  const [loadingUsage, setLoadingUsage] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const usageSessionRef = useRef(0);
+
+  const [migrateSource, setMigrateSource] = useState<RuntimeView | null>(null);
+  const [migrateTargetId, setMigrateTargetId] = useState('');
+  const [migrating, setMigrating] = useState(false);
+
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [applyingId, setApplyingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
 
   const currentPath = config.llama_server_path.trim();
   const currentKey = pathKey(currentPath);
-  // 当前配置用的启动程序还没登记：老用户的路径若只在 live 配置里（未保存 / 默认模板），
-  // 后端首次采纳扫描不到，这里给一条一次点击就能登记的路。
+  const runningKey = status?.managed && status.exe_path.trim() ? pathKey(status.exe_path) : '';
+
   const currentRegistered =
     currentPath !== '' && runtimes.some((runtime) => pathKey(runtime.exe_path) === currentKey);
+
+  // 排序：当前使用 → 托管下载 → 自然名称顺序（numeric: true）。
   const visible = useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return runtimes
       .filter((runtime) => {
         if (filter === 'official' && runtime.kind !== 'official') return false;
-        if (filter === 'fork' && runtime.kind === 'official') return false;
+        if (filter === 'fork' && runtime.kind !== 'fork') return false;
+        if (filter === 'custom' && (runtime.kind === 'official' || runtime.kind === 'fork')) {
+          return false;
+        }
         if (!keyword) return true;
-        return [runtime.name, runtime.family, runtime.build, runtime.exe_path].some((value) =>
-          value.toLowerCase().includes(keyword),
-        );
+        return [
+          runtime.name,
+          runtime.family,
+          runtime.backend,
+          runtime.build,
+          runtime.exe_path,
+        ].some((value) => value.toLowerCase().includes(keyword));
       })
       .sort((a, b) => {
-        const rank = (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9);
-        return rank !== 0 ? rank : a.name.localeCompare(b.name);
+        const aActive = currentKey !== '' && pathKey(a.exe_path) === currentKey;
+        const bActive = currentKey !== '' && pathKey(b.exe_path) === currentKey;
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        if (a.managed !== b.managed) return a.managed ? -1 : 1;
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
       });
-  }, [runtimes, filter, query]);
+  }, [runtimes, filter, query, currentKey]);
+
+  const migrateTargets = useMemo(() => {
+    if (!migrateSource) return [];
+    const sourceKey = pathKey(migrateSource.exe_path);
+    return runtimes.filter(
+      (rt) =>
+        rt.id !== migrateSource.id &&
+        !rt.missing &&
+        rt.exe_path.trim() !== '' &&
+        pathKey(rt.exe_path) !== sourceKey,
+    );
+  }, [runtimes, migrateSource]);
+
+  const hasOtherTargetFor = (runtime: RuntimeView) => {
+    const srcKey = pathKey(runtime.exe_path);
+    return runtimes.some(
+      (rt) =>
+        rt.id !== runtime.id &&
+        !rt.missing &&
+        rt.exe_path.trim() !== '' &&
+        pathKey(rt.exe_path) !== srcKey,
+    );
+  };
+
+  // 打开受管版本的卸载确认窗时按需计算目录占用字节数。
+  useEffect(() => {
+    usageSessionRef.current += 1;
+    const sid = usageSessionRef.current;
+    if (!removeTarget || !removeTarget.managed) {
+      setDiskUsage(null);
+      setLoadingUsage(false);
+      setDeleteFiles(true);
+      return;
+    }
+    setDeleteFiles(true);
+    setDiskUsage(null);
+    setLoadingUsage(true);
+    getDiskUsage(removeTarget.id)
+      .then((bytes) => {
+        if (sid === usageSessionRef.current) setDiskUsage(bytes);
+      })
+      .catch(() => {
+        if (sid === usageSessionRef.current) setDiskUsage(null);
+      })
+      .finally(() => {
+        if (sid === usageSessionRef.current) setLoadingUsage(false);
+      });
+  }, [removeTarget, getDiskUsage]);
+
+  useEffect(() => {
+    if (!migrateSource) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !migrating) setMigrateSource(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [migrateSource, migrating]);
+
+  useEffect(() => {
+    if (!removeTarget?.managed) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !removing) setRemoveTarget(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [removeTarget, removing]);
+
+  const handleApply = async (runtime: RuntimeView) => {
+    setApplyingId(runtime.id);
+    try {
+      await onApply(runtime.exe_path);
+    } finally {
+      setApplyingId(null);
+    }
+  };
 
   const handleProbe = async (runtime: RuntimeView) => {
     setProbingId(runtime.id);
     try {
       const result = await probe(runtime.id);
-      if (!result.ok) showToast(t('versions.probeFailed', { error: result.error }));
-      else if (result.build) showToast(t('versions.probeOk', { build: result.build }));
-      else showToast(t('versions.probeNoVersion'));
+      if (!result.ok) showToast(t('versions.probeFailed', { error: result.error }), 'error');
+      else if (result.build) showToast(t('versions.probeOk', { build: result.build }), 'success');
+      else showToast(t('versions.probeNoVersion'), 'info');
     } catch (err) {
-      showToast(String(err));
+      showToast(String(err), 'error');
     } finally {
       setProbingId(null);
     }
@@ -87,57 +221,122 @@ export function VersionsView({ config, onApply, showToast }: Props) {
     if (kind === runtime.kind) return;
     try {
       await setKind(runtime.id, kind);
-      showToast(t('versions.kindUpdated'));
+      showToast(t('versions.kindUpdated'), 'success');
     } catch (err) {
-      showToast(String(err));
-      // 落盘失败时把下拉框恢复成清单里的真实值。
+      showToast(String(err), 'error');
       void refresh();
     }
   };
 
   const handleRemove = async () => {
-    if (!removeTarget) return;
+    if (!removeTarget || removing) return;
+    const target = removeTarget;
+    const shouldDelete = target.managed ? deleteFiles : false;
+    setRemoving(true);
     try {
-      await remove(removeTarget.id);
-      showToast(t('versions.removed'));
-    } catch (err) {
-      showToast(String(err));
-    } finally {
+      await remove(target.id, shouldDelete);
+      showToast(
+        target.managed ? t('versions.uninstalled', { name: target.name }) : t('versions.removed'),
+        'success',
+      );
       setRemoveTarget(null);
+    } catch (err) {
+      showToast(String(err), 'error');
+    } finally {
+      setRemoving(false);
+    }
+  };
+
+  const openMigrate = (runtime: RuntimeView) => {
+    const sourceKey = pathKey(runtime.exe_path);
+    const firstTarget = runtimes.find(
+      (rt) =>
+        rt.id !== runtime.id &&
+        !rt.missing &&
+        rt.exe_path.trim() !== '' &&
+        pathKey(rt.exe_path) !== sourceKey,
+    );
+    setMigrateSource(runtime);
+    setMigrateTargetId(firstTarget?.id ?? '');
+  };
+
+  const handleMigrate = async () => {
+    if (!migrateSource || !migrateTargetId || migrating) return;
+    const target = runtimes.find((rt) => rt.id === migrateTargetId);
+    if (!target) return;
+    setMigrating(true);
+    try {
+      const updatedNames = await migrateConfigs(migrateSource.exe_path, target.exe_path);
+      await onConfigsMigrated(updatedNames, target.exe_path);
+      showToast(
+        updatedNames.length > 0
+          ? t('versions.migrateOk', { count: updatedNames.length, target: target.name })
+          : t('versions.migrateNone'),
+        updatedNames.length > 0 ? 'success' : 'info',
+      );
+      setMigrateSource(null);
+    } catch (err) {
+      showToast(String(err), 'error');
+    } finally {
+      setMigrating(false);
     }
   };
 
   const openDir = (runtime: RuntimeView) => {
-    void invoke('open_path', { path: runtime.root }).catch((err) => showToast(String(err)));
+    void invoke('open_path', { path: runtime.root }).catch((err) =>
+      showToast(String(err), 'error'),
+    );
   };
 
-  // 登记 live 配置正在用的启动程序（不依赖后端首次采纳，覆盖未保存的路径）。
+  const openAddDialog = () => {
+    setEditingRuntime(null);
+    setDialogOpen(true);
+  };
+
+  const openEditDialog = (runtime: RuntimeView) => {
+    setEditingRuntime(runtime);
+    setDialogOpen(true);
+  };
+
+  // 登记 live 配置正在用的启动程序；跳过 bin/Release 等泛化父目录，缺目录前缀时引导手动选目录。
+  const currentParentRoot = parentDirOf(currentPath);
   const adoptCurrent = async () => {
-    const normalized = currentPath.replace(/\\/g, '/');
-    const slash = normalized.lastIndexOf('/');
-    const root = slash > 0 ? normalized.slice(0, slash) : '';
-    const name = root.split('/').filter(Boolean).pop() || 'llama.cpp';
+    if (!currentParentRoot) {
+      showToast(t('versions.adoptNoRoot'), 'info');
+      openAddDialog();
+      return;
+    }
+    const name = meaningfulFolderName(currentParentRoot);
     setAdopting(true);
     try {
-      const probe = await probeExe(currentPath);
+      const [probeRes, detectRes] = await Promise.allSettled([
+        probeExe(currentPath),
+        detect(currentParentRoot),
+      ]);
+      const probed = probeRes.status === 'fulfilled' ? probeRes.value : null;
+      const detected = detectRes.status === 'fulfilled' ? detectRes.value : null;
       await add({
         name,
-        family: '',
+        family: 'llama.cpp',
         kind: 'custom',
-        root,
+        root: currentParentRoot,
         exe: currentPath,
-        build: probe.build,
-        versionLine: probe.version_line,
-        commit: probe.commit,
-        backend: '',
+        build: probed?.build ?? '',
+        versionLine: probed?.version_line ?? '',
+        commit: probed?.commit ?? '',
+        backend: detected?.backend ?? '',
       });
-      showToast(t('versions.added'));
+      showToast(t('versions.added'), 'success');
     } catch (err) {
-      showToast(String(err));
+      showToast(String(err), 'error');
     } finally {
       setAdopting(false);
     }
   };
+
+  const activeConfigLabel = activeName === 'default' ? t('config.default') : activeName;
+  const statusState = serverStatusState(status, unresponsive);
+  const runningDiffersFromConfig = Boolean(runningKey) && runningKey !== currentKey;
 
   return (
     <section className="versions">
@@ -153,10 +352,35 @@ export function VersionsView({ config, onApply, showToast }: Props) {
           <Button type="button" onClick={() => setSourceOpen(true)}>
             {t('versions.download')}
           </Button>
-          <Button variant="secondary" type="button" onClick={() => setDialogOpen(true)}>
+          <Button variant="secondary" type="button" onClick={openAddDialog}>
             {t('versions.register')}
           </Button>
         </div>
+      </div>
+
+      <div className="versions-context">
+        <div className="versions-context-info">
+          <span className="versions-context-item">
+            {t('versions.contextConfig', { name: activeConfigLabel })}
+          </span>
+          {isDirty && <span className="disabled-badge">{t('config.unsaved')}</span>}
+          {status?.managed && (
+            <span className={`status ${statusState}`}>{t(`status.${statusState}`)}</span>
+          )}
+          {runningDiffersFromConfig && (
+            <span className="versions-context-warn">
+              {t('control.runtimeRestartHint', {
+                running:
+                  runtimes.find((rt) => pathKey(rt.exe_path) === runningKey)?.name ??
+                  status?.exe_path ??
+                  '',
+              })}
+            </span>
+          )}
+        </div>
+        <Button variant="secondary" type="button" onClick={onGoRun}>
+          {t('versions.goToRun')}
+        </Button>
       </div>
 
       <div className="versions-toolbar">
@@ -171,7 +395,7 @@ export function VersionsView({ config, onApply, showToast }: Props) {
             <button
               key={entry.key}
               type="button"
-              className={`seg-btn${filter === entry.key ? ' active' : ''}`}
+              className={`versions-seg-btn${filter === entry.key ? ' active' : ''}`}
               onClick={() => setFilter(entry.key)}
             >
               {t(entry.label)}
@@ -184,6 +408,9 @@ export function VersionsView({ config, onApply, showToast }: Props) {
         <div className="versions-current">
           <span>
             {t('versions.currentUnregistered')} <code>{currentPath}</code>
+            {!currentParentRoot && (
+              <span className="versions-current-note"> · {t('versions.adoptNoRoot')}</span>
+            )}
           </span>
           <Button
             variant="secondary"
@@ -191,19 +418,28 @@ export function VersionsView({ config, onApply, showToast }: Props) {
             disabled={adopting}
             onClick={() => void adoptCurrent()}
           >
-            {adopting ? t('versions.adopting') : t('versions.adoptCurrent')}
+            {adopting
+              ? t('versions.adopting')
+              : currentParentRoot
+                ? t('versions.adoptCurrent')
+                : t('versions.register')}
+          </Button>
+        </div>
+      )}
+
+      {error && (
+        <div className="error-banner versions-error-banner">
+          <span>
+            {t('versions.loadError')}: {error}
+          </span>
+          <Button variant="secondary" type="button" onClick={() => void refresh()}>
+            {t('source.retry')}
           </Button>
         </div>
       )}
 
       <div className="runtime-list">
-        {loading && <div className="versions-empty">{t('app.loading')}</div>}
-
-        {!loading && error && (
-          <div className="versions-empty">
-            {t('versions.loadError')}: {error}
-          </div>
-        )}
+        {loading && <div className="versions-empty">{t('versions.loading')}</div>}
 
         {!loading && !error && runtimes.length === 0 && (
           <div className="versions-empty">
@@ -213,22 +449,37 @@ export function VersionsView({ config, onApply, showToast }: Props) {
               <Button type="button" onClick={() => setSourceOpen(true)}>
                 {t('versions.download')}
               </Button>
-              <Button variant="secondary" type="button" onClick={() => setDialogOpen(true)}>
+              <Button variant="secondary" type="button" onClick={openAddDialog}>
                 {t('versions.pickExisting')}
               </Button>
             </div>
           </div>
         )}
 
-        {!loading && !error && runtimes.length > 0 && visible.length === 0 && (
+        {!loading && runtimes.length > 0 && visible.length === 0 && (
           <div className="versions-empty">
             <p>{t('versions.noMatch')}</p>
           </div>
         )}
 
         {visible.map((runtime) => {
-          const active = currentKey !== '' && pathKey(runtime.exe_path) === currentKey;
-          const busy = probingId === runtime.id;
+          const rtKey = pathKey(runtime.exe_path);
+          const active = currentKey !== '' && rtKey === currentKey;
+          const isRunningThis = runningKey !== '' && rtKey === runningKey;
+          const busyProbe = probingId === runtime.id;
+          const busyApply = applyingId === runtime.id;
+          const applyDisabled =
+            runtime.missing ||
+            busyApply ||
+            saving ||
+            (active && (activeName === 'default' || !isDirty));
+          const removeDisabled = runtime.used_by.length > 0 || isRunningThis;
+          const removeDisabledTitle = isRunningThis
+            ? t('versions.removeRunning')
+            : runtime.used_by.length > 0
+              ? t('versions.removeUsed')
+              : undefined;
+
           return (
             <article
               key={runtime.id}
@@ -255,38 +506,54 @@ export function VersionsView({ config, onApply, showToast }: Props) {
                 </div>
                 {runtime.missing && <div className="runtime-warn">{t('versions.missing')}</div>}
                 {runtime.used_by.length > 0 && (
-                  <div className="runtime-note">
-                    {t('versions.usedBy', { names: runtime.used_by.join('、') })}
+                  <div className="runtime-note runtime-used-row">
+                    <span>{t('versions.usedBy', { names: runtime.used_by.join('、') })}</span>
+                    {hasOtherTargetFor(runtime) && (
+                      <button
+                        type="button"
+                        className="source-link"
+                        onClick={() => openMigrate(runtime)}
+                      >
+                        {t('versions.migrate')}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
               <div className="runtime-actions">
                 <Button
                   type="button"
-                  disabled={runtime.missing}
-                  onClick={() => onApply(runtime.exe_path)}
+                  disabled={applyDisabled}
+                  onClick={() => void handleApply(runtime)}
                 >
-                  {t('versions.apply')}
+                  {active && (activeName === 'default' || !isDirty)
+                    ? t('versions.appliedShort')
+                    : activeName === 'default'
+                      ? t('versions.apply')
+                      : t('versions.applyAndSave')}
+                </Button>
+                <Button variant="secondary" type="button" onClick={() => openEditDialog(runtime)}>
+                  {t('versions.edit')}
                 </Button>
                 <Button
                   variant="secondary"
                   type="button"
-                  disabled={busy}
+                  disabled={busyProbe}
                   onClick={() => void handleProbe(runtime)}
                 >
-                  {busy ? t('versions.probing') : t('versions.probe')}
+                  {busyProbe ? t('versions.probing') : t('versions.probe')}
                 </Button>
                 <Button variant="secondary" type="button" onClick={() => openDir(runtime)}>
                   {t('versions.openDir')}
                 </Button>
                 <Button
-                  variant="secondary-danger"
+                  variant={runtime.managed ? 'secondary-danger' : 'secondary'}
                   type="button"
-                  disabled={runtime.used_by.length > 0}
-                  title={runtime.used_by.length > 0 ? t('versions.removeUsed') : undefined}
+                  disabled={removeDisabled}
+                  title={removeDisabledTitle}
                   onClick={() => setRemoveTarget(runtime)}
                 >
-                  {t('versions.remove')}
+                  {runtime.managed ? t('versions.uninstall') : t('versions.removeRecord')}
                 </Button>
               </div>
             </article>
@@ -296,42 +563,215 @@ export function VersionsView({ config, onApply, showToast }: Props) {
 
       <SourceDialog
         open={sourceOpen}
+        runtimes={runtimes}
         onClose={() => setSourceOpen(false)}
         onInstalled={() => {
-          // 新条目按来源可能是 official 或 fork；清掉筛选，保证它立刻可见。
           setFilter('all');
           setQuery('');
           void refresh();
         }}
         onPickExisting={() => {
           setSourceOpen(false);
-          setDialogOpen(true);
+          openAddDialog();
         }}
         showToast={showToast}
       />
 
       <RuntimeDialog
         open={dialogOpen}
-        onClose={() => setDialogOpen(false)}
-        onAdded={() => {
+        editing={editingRuntime}
+        onClose={() => {
+          setDialogOpen(false);
+          setEditingRuntime(null);
+        }}
+        onSaved={(mode) => {
           void refresh();
-          showToast(t('versions.added'));
+          showToast(mode === 'edit' ? t('versions.updated') : t('versions.added'), 'success');
         }}
         detect={detect}
         probeExe={probeExe}
         add={add}
+        update={update}
       />
 
+      {/* 非受管版本仅移除记录：走通用确认弹窗 */}
       <ConfirmDialog
-        open={removeTarget !== null}
+        open={removeTarget !== null && !removeTarget.managed}
         title={t('versions.removeTitle')}
         message={t('versions.removeBody', { name: removeTarget?.name ?? '' })}
-        confirmText={t('versions.remove')}
+        confirmText={t('versions.removeRecord')}
         cancelText={t('common.cancel')}
         danger
         onConfirm={() => void handleRemove()}
-        onCancel={() => setRemoveTarget(null)}
+        onCancel={() => {
+          if (!removing) setRemoveTarget(null);
+        }}
       />
+
+      {/* 受管（应用下载）版本卸载确认：展示目录、磁盘占用与是否删除本地文件选项 */}
+      {removeTarget !== null && removeTarget.managed && (
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            if (!removing) setRemoveTarget(null);
+          }}
+        >
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('versions.uninstallTitle')}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-title">
+              {t('versions.uninstallTitle')}
+              <button
+                type="button"
+                className="modal-close"
+                aria-label={t('common.close')}
+                disabled={removing}
+                onClick={() => setRemoveTarget(null)}
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    d="M4 4l8 8M12 4l-8 8"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    fill="none"
+                  />
+                </svg>
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="modal-hint">
+                {t('versions.uninstallBody', { name: removeTarget.name })}
+              </p>
+              <code className="runtime-dir" title={removeTarget.root}>
+                {removeTarget.root}
+              </code>
+              <label className="runtime-check">
+                <input
+                  type="checkbox"
+                  checked={deleteFiles}
+                  disabled={removing}
+                  onChange={(event) => setDeleteFiles(event.currentTarget.checked)}
+                />
+                <span>
+                  {loadingUsage
+                    ? t('versions.deleteFilesChecking')
+                    : diskUsage !== null
+                      ? t('versions.deleteFilesCheck', { size: formatBytes(diskUsage) })
+                      : t('versions.deleteFilesUnknown')}
+                </span>
+              </label>
+            </div>
+            <div className="modal-actions">
+              <Button
+                variant="secondary"
+                type="button"
+                disabled={removing}
+                onClick={() => setRemoveTarget(null)}
+              >
+                {t('common.cancel')}
+              </Button>
+              <Button
+                variant="danger"
+                type="button"
+                disabled={removing}
+                onClick={() => void handleRemove()}
+              >
+                {removing ? t('versions.uninstalling') : t('versions.uninstall')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批量迁移占用配置弹窗 */}
+      {migrateSource !== null && (
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            if (!migrating) setMigrateSource(null);
+          }}
+        >
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('versions.migrateTitle')}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-title">
+              {t('versions.migrateTitle')}
+              <button
+                type="button"
+                className="modal-close"
+                aria-label={t('common.close')}
+                disabled={migrating}
+                onClick={() => setMigrateSource(null)}
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    d="M4 4l8 8M12 4l-8 8"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    fill="none"
+                  />
+                </svg>
+              </button>
+            </div>
+            <div className="modal-body">
+              <p className="modal-hint">
+                {t('versions.migrateBody', { name: migrateSource.name })}
+              </p>
+              <div className="versions-migrate-configs">
+                {migrateSource.used_by.map((cfgName) => (
+                  <span key={cfgName} className="runtime-managed">
+                    {cfgName}
+                  </span>
+                ))}
+              </div>
+              <div className="field">
+                <label htmlFor="migrate-target-select">{t('versions.migrateTarget')}</label>
+                <select
+                  id="migrate-target-select"
+                  className="source-select"
+                  value={migrateTargetId}
+                  disabled={migrating || migrateTargets.length === 0}
+                  onChange={(event) => setMigrateTargetId(event.currentTarget.value)}
+                >
+                  {migrateTargets.map((rt) => (
+                    <option key={rt.id} value={rt.id}>
+                      {rt.name}
+                      {rt.backend ? ` (${rt.backend})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="modal-actions">
+              <Button
+                variant="secondary"
+                type="button"
+                disabled={migrating}
+                onClick={() => setMigrateSource(null)}
+              >
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="button"
+                disabled={migrating || !migrateTargetId}
+                onClick={() => void handleMigrate()}
+              >
+                {migrating ? t('versions.migrating') : t('versions.migrateConfirm')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

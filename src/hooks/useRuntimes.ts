@@ -2,6 +2,28 @@ import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { RuntimeDetect, RuntimeProbe, RuntimeView } from '../types';
 
+export interface AddRuntimeInput {
+  name: string;
+  family: string;
+  kind: string;
+  root: string;
+  exe: string;
+  build: string;
+  versionLine: string;
+  commit: string;
+  backend: string;
+}
+
+export interface UpdateRuntimeInput {
+  id: string;
+  name: string;
+  family: string;
+  kind: string;
+  root: string;
+  exe: string;
+  backend: string;
+}
+
 // 运行时登记表（官方构建与各类 fork）的前端入口。
 // 列表在挂载、窗口重新聚焦、以及每次写操作后刷新：用户可能在外部挪动目录 / 新编译一份。
 export function useRuntimes() {
@@ -44,17 +66,7 @@ export function useRuntimes() {
   );
 
   const add = useCallback(
-    async (input: {
-      name: string;
-      family: string;
-      kind: string;
-      root: string;
-      exe: string;
-      build: string;
-      versionLine: string;
-      commit: string;
-      backend: string;
-    }) => {
+    async (input: AddRuntimeInput) => {
       const added = await invoke<RuntimeView>('add_runtime', { input });
       await refresh();
       return added;
@@ -62,9 +74,23 @@ export function useRuntimes() {
     [refresh],
   );
 
+  const update = useCallback(
+    async (input: UpdateRuntimeInput) => {
+      const updated = await invoke<RuntimeView>('update_runtime', { input });
+      await refresh();
+      return updated;
+    },
+    [refresh],
+  );
+
+  const getDiskUsage = useCallback(
+    (id: string) => invoke<number>('get_runtime_disk_usage', { id }),
+    [],
+  );
+
   const remove = useCallback(
-    async (id: string) => {
-      await invoke('remove_runtime', { id });
+    async (id: string, deleteFiles = false) => {
+      await invoke('remove_runtime', { id, deleteFiles });
       await refresh();
     },
     [refresh],
@@ -87,6 +113,18 @@ export function useRuntimes() {
     [refresh],
   );
 
+  const migrateConfigs = useCallback(
+    async (fromExePath: string, toExePath: string) => {
+      const updatedNames = await invoke<string[]>('migrate_runtime_configs', {
+        fromExePath,
+        toExePath,
+      });
+      await refresh();
+      return updatedNames;
+    },
+    [refresh],
+  );
+
   return {
     runtimes,
     loading,
@@ -95,8 +133,11 @@ export function useRuntimes() {
     detect,
     probeExe,
     add,
+    update,
+    getDiskUsage,
     remove,
     probe,
     setKind,
+    migrateConfigs,
   };
 }

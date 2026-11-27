@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useServer } from './hooks/useServer';
+import { useRuntimes } from './hooks/useRuntimes';
+import { pathKey } from './lib/runtimeUtils';
 import { ControlPanel } from './components/ControlPanel';
 import { LogPanel } from './components/LogPanel';
 import { BasicParamsPanel } from './components/BasicParamsPanel';
@@ -63,6 +65,8 @@ export default function App() {
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const { t } = useI18n();
   const server = useServer();
+  // 在顶层持有版本列表：运行页与版本页共用同一份实时数据，切页无闪烁且增删改立即同步。
+  const runtimesState = useRuntimes();
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const updater = useUpdater();
   // 一级视图：运行（配置/日志）与版本（运行时登记表）。
@@ -124,6 +128,8 @@ export default function App() {
     applyEnabled,
     setAdjustingAdvanced,
     handleSave,
+    saveRuntimeToActive,
+    reloadConfigsAfterMigrate,
     handleStart,
     handleStop,
     handleOpenPreview,
@@ -323,13 +329,41 @@ export default function App() {
     const text = configToCommand(source, registry);
     const name = activeName === 'default' ? t('config.default') : activeName;
     const ok = await copyToClipboard(text);
-    showToast(ok ? t('app.share.copiedNamed', { name }) : t('app.share.copyFailed'));
+    showToast(
+      ok ? t('app.share.copiedNamed', { name }) : t('app.share.copyFailed'),
+      ok ? 'success' : 'error',
+    );
   };
 
-  // 版本页「应用」：只改 live 配置的启动程序路径，落盘仍走用户显式的保存动作。
-  const applyRuntime = (exePath: string) => {
-    setConfig((current) => (current ? { ...current, llama_server_path: exePath } : current));
-    showToast(t('versions.applied'));
+  // 版本页「应用 / 应用并保存」：
+  // 命名配置直接写入并保存 configs.toml；默认配置只读，写入编辑区并提示用户回运行页另存。
+  const applyRuntime = async (exePath: string) => {
+    if (!config) return;
+    if (activeName === 'default') {
+      setConfig((current) => (current ? { ...current, llama_server_path: exePath } : current));
+      showToast(t('versions.appliedDefault'), 'info');
+      return;
+    }
+    try {
+      await saveRuntimeToActive(exePath);
+      void runtimesState.refresh();
+      const runningDiffers =
+        !!status?.managed &&
+        status.exe_path.trim() !== '' &&
+        pathKey(status.exe_path) !== pathKey(exePath);
+      if (runningDiffers) {
+        showToast(t('versions.appliedSavedRestart', { name: activeName }), 'info');
+      } else {
+        showToast(t('versions.appliedSaved', { name: activeName }), 'success');
+      }
+    } catch (err) {
+      showToast(String(err), 'error');
+    }
+  };
+
+  const openVersionsView = () => {
+    setView('versions');
+    void runtimesState.refresh();
   };
 
   // 把解析出的套用计划真正写入配置：已知 flag 落到对应字段并启用高级键，
@@ -467,6 +501,7 @@ export default function App() {
               <rect x="3" y="4" width="18" height="16" rx="2" />
               <path d="m7 9 3 3-3 3M13 15h4" />
             </svg>
+            <span className="rail-label">{t('nav.run')}</span>
           </button>
           <button
             type="button"
@@ -474,7 +509,7 @@ export default function App() {
             title={t('nav.versions')}
             aria-label={t('nav.versions')}
             aria-current={view === 'versions' ? 'page' : undefined}
-            onClick={() => setView('versions')}
+            onClick={openVersionsView}
           >
             <svg
               viewBox="0 0 24 24"
@@ -490,6 +525,7 @@ export default function App() {
               <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
               <path d="M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5" />
             </svg>
+            <span className="rail-label">{t('nav.versions')}</span>
           </button>
         </nav>
         <div className="app-main">
@@ -511,6 +547,7 @@ export default function App() {
             <ControlPanel
               status={status}
               config={config}
+              runtimes={runtimesState.runtimes}
               modelMissing={modelMissing}
               modelSize={modelSize}
               starting={starting}
@@ -562,6 +599,8 @@ export default function App() {
                   models={models}
                   serverCandidates={serverCandidates}
                   onForgetServerPath={forgetServerPath}
+                  runtimes={runtimesState.runtimes}
+                  onOpenVersions={openVersionsView}
                   modelDirCandidates={modelDirCandidates}
                   onForgetModelDir={forgetModelDir}
                   onChange={setConfig}
@@ -595,17 +634,35 @@ export default function App() {
 
               <section className="column main log-side">
                 <MetricsPanel perf={perf} />
-                <LogPanel logs={logs} onClear={handleClearLogs} onError={showToast} />
+                <LogPanel
+                  logs={logs}
+                  onClear={handleClearLogs}
+                  onError={(message) => showToast(message, 'error')}
+                />
               </section>
             </div>
           ) : (
-            <VersionsView config={config} onApply={applyRuntime} showToast={showToast} />
+            <VersionsView
+              config={config}
+              activeName={activeName}
+              isDirty={isDirty}
+              status={status}
+              unresponsive={unresponsive}
+              saving={saving}
+              runtimesState={runtimesState}
+              onApply={applyRuntime}
+              onConfigsMigrated={reloadConfigsAfterMigrate}
+              onGoRun={() => setView('run')}
+              showToast={showToast}
+            />
           )}
 
           {error && <div className="error-banner">{error}</div>}
         </div>
       </div>
-      {toast && <Toast key={toast.id} message={toast.message} onDismiss={dismissToast} />}
+      {toast && (
+        <Toast key={toast.id} message={toast.message} tone={toast.tone} onDismiss={dismissToast} />
+      )}
       <SettingsDialog
         open={showSettings}
         onClose={() => setShowSettings(false)}
