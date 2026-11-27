@@ -105,7 +105,7 @@ export interface PerfSnapshot {
 }
 
 // 应用级设置（与服务器启动配置 ServerConfig 解耦）。
-// update_proxy 留空 = 更新直连；填写 = 仅走该代理地址。
+// update_proxy 留空 = 更新与版本下载直连；填写 = 两者都走该代理地址。
 // auto_check_updates = 启动时是否自动检查更新（不打扰：仅提示+徽标，绝不静默安装）。
 // recent_servers = 本机用过的 llama-server 可执行文件路径（索引 0 最近用过），供路径输入框给候选。
 // recent_model_dirs = 本机用过的模型目录（与 recent_servers 同款 MRU 机制），供模型目录输入框给候选。
@@ -153,4 +153,105 @@ export type UiTheme = 'default' | 'parchment';
 export interface PathCandidate {
   path: string;
   used_by_config: boolean;
+}
+
+// ── 运行时（llama.cpp 构建）登记表 ─────────────────────────────────────
+// 官方构建与各类 fork 统一建模：身份 = root + exe，build / version_line 只是展示字段
+// （fork 的 --version 可能不存在或格式不同，不能作为主键）。
+export interface RuntimeSource {
+  // manual | github | archive（B 阶段的自定义下载源复用这组字段）
+  kind: string;
+  repo: string;
+  tag: string;
+  url: string;
+}
+
+export interface RuntimeEntry {
+  id: string;
+  name: string;
+  // 构建家族，自由文本（llama.cpp / ik_llama.cpp / ...），不维护枚举表
+  family: string;
+  // official | fork | custom，仅用于筛选与徽章
+  kind: string;
+  // 绝对路径（/ 分隔）
+  root: string;
+  // 相对 root 的启动程序路径（也允许绝对路径）
+  exe: string;
+  // 本应用下载解压的目录才允许删除文件；手工登记的引用型目录恒为 false
+  managed: boolean;
+  build: string;
+  version_line: string;
+  commit: string;
+  backend: string;
+  source: RuntimeSource | null;
+  added_at: number;
+}
+
+// 列表项：清单字段 + 现场校验结果。
+export interface RuntimeView extends RuntimeEntry {
+  exe_path: string;
+  missing: boolean;
+  // 仍指向该启动程序的命名配置
+  used_by: string[];
+}
+
+// `--version` 探测结果。ok = 进程正常结束，不代表一定读到了版本号。
+export interface RuntimeProbe {
+  ok: boolean;
+  build: string;
+  commit: string;
+  version_line: string;
+  error: string;
+}
+
+// 选中目录后的扫描结果：auto 为空表示按约定名字没找到启动程序，需用户手动指定。
+export interface RuntimeDetect {
+  root: string;
+  candidates: string[];
+  auto: string | null;
+  probe: RuntimeProbe | null;
+}
+
+// 内置下载来源（官方 + 社区分支）。id 与后端 sources.rs 的 SOURCES 对齐。
+export interface RuntimeSourceInfo {
+  id: string;
+  name: string;
+  repo: string;
+  family: string;
+  kind: string;
+}
+
+export interface RuntimeSourcesView {
+  sources: RuntimeSourceInfo[];
+  // 默认安装父目录：%LOCALAPPDATA%/OhMyLlama/runtimes
+  install_root: string;
+}
+
+// 某个 release 下按当前平台过滤后的安装包。
+export interface SourceAsset {
+  name: string;
+  // 面向用户的后端标签（CPU / CUDA 12.4 / Vulkan / ROCm gfx110X）
+  label: string;
+  size: number;
+  url: string;
+  backend: string;
+  recommended: boolean;
+}
+
+export interface SourceRelease {
+  tag: string;
+  name: string;
+  published_at: string;
+  prerelease: boolean;
+  assets: SourceAsset[];
+}
+
+// 下载/解压进度事件（runtime-install://progress）。
+export interface RuntimeInstallProgress {
+  source_id: string;
+  asset: string;
+  // download | extract | done
+  phase: string;
+  received: number;
+  total: number;
 }

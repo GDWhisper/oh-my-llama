@@ -14,6 +14,7 @@ import { listenGuarded } from './lib/listenGuarded';
 import { serverStatusState } from './lib/statusState';
 import { useI18n } from './i18n';
 import { SettingsDialog } from './components/SettingsDialog';
+import { VersionsView } from './components/VersionsView';
 import { UpdateDialog } from './components/UpdateDialog';
 import { UpdateToast } from './components/UpdateToast';
 import { Toast } from './components/Toast';
@@ -64,6 +65,9 @@ export default function App() {
   const server = useServer();
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const updater = useUpdater();
+  // 一级视图：运行（配置/日志）与版本（运行时登记表）。
+  // 两个视图共用 header 与 useServer：切到版本页时服务状态轮询与日志接收不中断。
+  const [view, setView] = useState<'run' | 'versions'>('run');
 
   // 任务栏小窗是原生自绘（没有 webview，也就没有 i18n 环境）：标签由本窗口按当前语言
   // 注入，后端在收到之前用中文兜底。t 随语言变化换引用，故切语言会重推一次。
@@ -151,7 +155,7 @@ export default function App() {
   // 为空、top 回退 0、标题被配置管理卡片压住（看似"没吸顶"）。
   const configReady = config != null;
   useEffect(() => {
-    if (!configReady) return;
+    if (!configReady || view !== 'run') return;
     const el = document.querySelector<HTMLElement>('.config-manager');
     if (!el) return;
     const apply = () => {
@@ -161,7 +165,7 @@ export default function App() {
     const observer = new ResizeObserver(apply);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [configReady]);
+  }, [configReady, view]);
 
   // 切配置守卫：当前有未保存改动时，先弹二次确认而非静默丢弃（脏数据提示）。
   const [pendingSelect, setPendingSelect] = useState<string | null>(null);
@@ -322,6 +326,12 @@ export default function App() {
     showToast(ok ? t('app.share.copiedNamed', { name }) : t('app.share.copyFailed'));
   };
 
+  // 版本页「应用」：只改 live 配置的启动程序路径，落盘仍走用户显式的保存动作。
+  const applyRuntime = (exePath: string) => {
+    setConfig((current) => (current ? { ...current, llama_server_path: exePath } : current));
+    showToast(t('versions.applied'));
+  };
+
   // 把解析出的套用计划真正写入配置：已知 flag 落到对应字段并启用高级键，
   // 未知 flag 以自定义参数（extra_args）原样进入启动命令。
   // 编辑态统一以覆盖方式实时回写配置（含必要参数一并套用，复原按钮负责回退）。
@@ -434,112 +444,166 @@ export default function App() {
     <main className="app">
       <TitleBar />
       <div className="app-shell">
-        <header className="header">
-          <div className="header-top">
-            <div className="header-title">
-              <h1>Oh My Llama</h1>
-              <div className={`status ${statusClass}`}>{statusText}</div>
+        <nav className="rail" aria-label={t('nav.title')}>
+          <button
+            type="button"
+            className={`rail-btn${view === 'run' ? ' active' : ''}`}
+            title={t('nav.run')}
+            aria-label={t('nav.run')}
+            aria-current={view === 'run' ? 'page' : undefined}
+            onClick={() => setView('run')}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="m7 9 3 3-3 3M13 15h4" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`rail-btn${view === 'versions' ? ' active' : ''}`}
+            title={t('nav.versions')}
+            aria-label={t('nav.versions')}
+            aria-current={view === 'versions' ? 'page' : undefined}
+            onClick={() => setView('versions')}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
+              <path d="M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5" />
+            </svg>
+          </button>
+        </nav>
+        <div className="app-main">
+          <header className="header">
+            <div className="header-top">
+              <div className="header-title">
+                <h1>Oh My Llama</h1>
+                <div className={`status ${statusClass}`}>{statusText}</div>
+              </div>
+              <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
+                  />
+                </svg>
+              </IconButton>
             </div>
-            <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
-              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
+            <ControlPanel
+              status={status}
+              config={config}
+              modelMissing={modelMissing}
+              modelSize={modelSize}
+              starting={starting}
+              stopping={stopping}
+              previewUrl={previewUrl}
+              onStart={handleStart}
+              onStop={handleStop}
+              onOpenPreview={handleOpenPreview}
+            />
+          </header>
+
+          {view === 'run' ? (
+            <div className="layout">
+              <section className="column sidebar">
+                <ConfigManager
+                  configs={configs}
+                  activeName={activeName}
+                  isDirty={isDirty}
+                  renameTarget={renameTarget}
+                  onSelect={requestSelect}
+                  onRestoreConfig={requestRestore}
+                  onCreateEmpty={requestCreateEmpty}
+                  onShare={shareConfig}
+                  onSaveAsNew={requestSaveAsNew}
+                  onSave={handleSave}
+                  saving={saving}
+                  onRename={requestRename}
+                  onDelete={deleteConfig}
+                  nameDialog={nameDialog}
+                  nameDialogModelName={nameDialogModelName}
+                  onNameConfirm={confirmName}
+                  onNameCancel={cancelName}
                 />
-              </svg>
-            </IconButton>
-          </div>
-          <ControlPanel
-            status={status}
-            config={config}
-            modelMissing={modelMissing}
-            modelSize={modelSize}
-            starting={starting}
-            stopping={stopping}
-            previewUrl={previewUrl}
-            onStart={handleStart}
-            onStop={handleStop}
-            onOpenPreview={handleOpenPreview}
-          />
-        </header>
+                <RawParams
+                  config={config}
+                  registry={registry}
+                  configName={activeName}
+                  configEpoch={configEpoch}
+                  onApply={(p) => applyPlan(p)}
+                  onRestore={(cfg) => {
+                    setConfig(cfg);
+                    applyEnabled(cfg);
+                  }}
+                  showToast={showToast}
+                />
+                {/* （追加提醒弹窗已移除） */}
+                <BasicParamsPanel
+                  config={config}
+                  models={models}
+                  serverCandidates={serverCandidates}
+                  onForgetServerPath={forgetServerPath}
+                  modelDirCandidates={modelDirCandidates}
+                  onForgetModelDir={forgetModelDir}
+                  onChange={setConfig}
+                />
+                <AdvancedParamsPanel
+                  config={config}
+                  adjustingAdvanced={adjustingAdvanced}
+                  availableAdvancedOptions={availableAdvancedOptions}
+                  enabledAdvancedKeys={enabledAdvancedKeys}
+                  disabledAdvancedKeys={disabledAdvancedKeys}
+                  advancedFlashAttn={advancedFlashAttn}
+                  advancedThreads={advancedThreads}
+                  advancedBatchSize={advancedBatchSize}
+                  advancedPredict={advancedPredict}
+                  onRemoveExtraArg={removeExtraArg}
+                  onUpdateExtraArg={updateExtraArg}
+                  onToggleExtraArg={toggleExtraArg}
+                  onToggleAdjust={() => setAdjustingAdvanced((value) => !value)}
+                  onAddKey={addAdvancedKey}
+                  onRemoveKey={removeAdvancedKey}
+                  onToggleDisableKey={toggleDisableKey}
+                  onClearAdvanced={clearAdvanced}
+                  onChange={setConfig}
+                  registry={registry}
+                  onAddStructuredKey={addStructuredKey}
+                  onRemoveStructuredKey={removeStructuredKey}
+                  onStructuredValueChange={setStructuredValue}
+                  onToggleDisableStructuredKey={toggleDisableStructuredKey}
+                />
+              </section>
 
-        <div className="layout">
-          <section className="column sidebar">
-            <ConfigManager
-              configs={configs}
-              activeName={activeName}
-              isDirty={isDirty}
-              renameTarget={renameTarget}
-              onSelect={requestSelect}
-              onRestoreConfig={requestRestore}
-              onCreateEmpty={requestCreateEmpty}
-              onShare={shareConfig}
-              onSaveAsNew={requestSaveAsNew}
-              onSave={handleSave}
-              saving={saving}
-              onRename={requestRename}
-              onDelete={deleteConfig}
-              nameDialog={nameDialog}
-              nameDialogModelName={nameDialogModelName}
-              onNameConfirm={confirmName}
-              onNameCancel={cancelName}
-            />
-            <RawParams
-              config={config}
-              registry={registry}
-              configName={activeName}
-              configEpoch={configEpoch}
-              onApply={(p) => applyPlan(p)}
-              onRestore={(cfg) => {
-                setConfig(cfg);
-                applyEnabled(cfg);
-              }}
-              showToast={showToast}
-            />
-            {/* （追加提醒弹窗已移除） */}
-            <BasicParamsPanel
-              config={config}
-              models={models}
-              serverCandidates={serverCandidates}
-              onForgetServerPath={forgetServerPath}
-              modelDirCandidates={modelDirCandidates}
-              onForgetModelDir={forgetModelDir}
-              onChange={setConfig}
-            />
-            <AdvancedParamsPanel
-              config={config}
-              adjustingAdvanced={adjustingAdvanced}
-              availableAdvancedOptions={availableAdvancedOptions}
-              enabledAdvancedKeys={enabledAdvancedKeys}
-              disabledAdvancedKeys={disabledAdvancedKeys}
-              advancedFlashAttn={advancedFlashAttn}
-              advancedThreads={advancedThreads}
-              advancedBatchSize={advancedBatchSize}
-              advancedPredict={advancedPredict}
-              onRemoveExtraArg={removeExtraArg}
-              onUpdateExtraArg={updateExtraArg}
-              onToggleExtraArg={toggleExtraArg}
-              onToggleAdjust={() => setAdjustingAdvanced((value) => !value)}
-              onAddKey={addAdvancedKey}
-              onRemoveKey={removeAdvancedKey}
-              onToggleDisableKey={toggleDisableKey}
-              onClearAdvanced={clearAdvanced}
-              onChange={setConfig}
-              registry={registry}
-              onAddStructuredKey={addStructuredKey}
-              onRemoveStructuredKey={removeStructuredKey}
-              onStructuredValueChange={setStructuredValue}
-              onToggleDisableStructuredKey={toggleDisableStructuredKey}
-            />
-          </section>
+              <section className="column main log-side">
+                <MetricsPanel perf={perf} />
+                <LogPanel logs={logs} onClear={handleClearLogs} onError={showToast} />
+              </section>
+            </div>
+          ) : (
+            <VersionsView config={config} onApply={applyRuntime} showToast={showToast} />
+          )}
 
-          <section className="column main log-side">
-            <MetricsPanel perf={perf} />
-            <LogPanel logs={logs} onClear={handleClearLogs} onError={showToast} />
-          </section>
+          {error && <div className="error-banner">{error}</div>}
         </div>
-
-        {error && <div className="error-banner">{error}</div>}
       </div>
       {toast && <Toast key={toast.id} message={toast.message} onDismiss={dismissToast} />}
       <SettingsDialog
