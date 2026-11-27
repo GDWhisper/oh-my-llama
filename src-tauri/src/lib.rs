@@ -5725,8 +5725,8 @@ version: 5412 (deadbeef)\n";
     #[test]
     fn runtime_platform_ik_filter_and_recommendations_match_rules() {
         use crate::sources::{
-            asset_label, asset_matches_platform, find_cudart_asset, ik_asset_allowed,
-            is_recommended_asset, GhAsset, GhRelease,
+            asset_label, find_cudart_asset, ik_asset_allowed, is_recommended_asset, GhAsset,
+            GhRelease,
         };
 
         // 通用包不再返回硬编码中文「通用」。
@@ -5774,6 +5774,7 @@ version: 5412 (deadbeef)\n";
 
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         {
+            use crate::sources::asset_matches_platform;
             assert!(!asset_matches_platform("llama-b1-bin-darwin-arm64.zip"));
             assert!(!asset_matches_platform("llama-b1-bin-darwin-x64.zip"));
             assert!(!asset_matches_platform("llama-b1-bin-win32-x86.zip"));
