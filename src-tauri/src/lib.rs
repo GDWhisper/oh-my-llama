@@ -39,6 +39,14 @@ use params::{find_spec, get_param_registry};
 mod perf;
 use perf::{get_perf_stats, record_log_line, reset_perf};
 
+// 运行时（llama.cpp 构建）登记表：官方构建与各类 fork 统一建模。
+// 命令在 run() 的 generate_handler! 里按 runtimes:: 前缀注册。
+pub mod runtimes;
+
+// 运行时来源目录与下载安装（B 阶段）：内置官方 + 社区分支，只读 GitHub Releases。
+// 命令同样在 run() 的 generate_handler! 里按 sources:: 前缀注册。
+pub mod sources;
+
 // 各 DPI 档位下 shell 实际请求的图标尺寸（原始 RGBA），由 scripts/gen_app_icons.py 生成
 mod icon_assets;
 
@@ -744,7 +752,7 @@ const RECENT_PATHS_MAX: usize = 10;
 
 // 路径归一化去重键：Windows 下路径大小写不敏感、且 / 与 \ 常混用
 // （一键传参回填的往往是 / 分隔），不归一会攒出指向同一个文件的重复条目。
-fn path_key(path: &str) -> String {
+pub(crate) fn path_key(path: &str) -> String {
     path.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
@@ -955,7 +963,18 @@ pub fn run() {
             set_taskbar_metrics_labels,
             get_taskbar_widget_support,
             get_perf_stats,
-            get_param_registry
+            get_param_registry,
+            runtimes::list_runtimes,
+            runtimes::detect_runtime_dir,
+            runtimes::add_runtime,
+            runtimes::remove_runtime,
+            runtimes::probe_runtime,
+            runtimes::probe_runtime_exe,
+            runtimes::set_runtime_kind,
+            sources::list_runtime_sources,
+            sources::list_source_releases,
+            sources::install_runtime,
+            sources::cancel_runtime_install
         ])
         .setup(|app| {
             // ── 系统托盘 ────────────────────────────────────────────────
@@ -1398,6 +1417,22 @@ fn load_store(path: &std::path::Path) -> ConfigStore {
         }
     }
     ConfigStore::default()
+}
+
+/// 供运行时登记表计算「被哪些配置使用」：只取名称与启动程序路径，
+/// 不把 ConfigStore 的内部结构暴露给子模块。排序保证提示文案顺序稳定。
+pub(crate) fn named_config_server_paths() -> Vec<(String, String)> {
+    let Ok(app_data) = resolve_app_data() else {
+        return Vec::new();
+    };
+    let store = load_store(&configs_path(&app_data));
+    let mut paths: Vec<(String, String)> = store
+        .configs
+        .into_iter()
+        .map(|(name, config)| (name, config.llama_server_path))
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    paths
 }
 
 fn save_store(path: &std::path::Path, store: &ConfigStore) -> Result<(), String> {
@@ -4820,5 +4855,232 @@ enabled_advanced_params = ["ctx_size"]
         assert!(is_keep_awake_group_id(TRAY_ID_KEEP_AWAKE_CUSTOM));
         // 前缀命中但数字非法：仍属单选组，事件结束必须照常对齐勾选态。
         assert!(is_keep_awake_group_id("tray-keep-awake-min-abc"));
+    }
+
+    #[test]
+    fn runtime_server_names_are_ranked() {
+        use crate::runtimes::server_rank;
+        assert_eq!(server_rank("llama-serve.exe"), Some(0));
+        assert_eq!(server_rank("LLAMA-SERVE.EXE"), Some(0));
+        assert_eq!(server_rank("llama-serve"), Some(0));
+        assert_eq!(server_rank("llama-server.exe"), Some(1));
+        assert_eq!(server_rank("llama-server"), Some(1));
+        assert_eq!(server_rank("server.exe"), Some(2));
+        assert_eq!(server_rank("llama-cli.exe"), None);
+        assert_eq!(server_rank("llama-server-model.gguf"), None);
+    }
+
+    #[test]
+    fn runtime_version_line_parses_official_and_legacy() {
+        use crate::runtimes::parse_version_line;
+        let official = parse_version_line(
+            "llama_model_loader: loaded meta data\nbuild: 90 (908a9e5) with GNU 11.4.0 for Linux aarch64\n",
+        )
+        .expect("官方版本行应可解析");
+        assert_eq!(official.build, "90");
+        assert_eq!(official.commit, "908a9e5");
+
+        let legacy = parse_version_line("version: 0 (unknown)").expect("旧版版本行应可解析");
+        assert_eq!(legacy.build, "0");
+        assert_eq!(legacy.commit, "unknown");
+
+        let build_only = parse_version_line("build: b5412").expect("只有 build 也要解析");
+        assert_eq!(build_only.build, "b5412");
+        assert!(build_only.commit.is_empty());
+
+        assert!(parse_version_line("no build info here").is_none());
+    }
+
+    #[test]
+    fn runtime_executable_is_stored_relative_to_root() {
+        use crate::runtimes::relative_to_root;
+        use std::path::Path;
+        assert_eq!(
+            relative_to_root(
+                Path::new("runtimes/b12399-win-vulkan-x64"),
+                Path::new("runtimes/b12399-win-vulkan-x64/llama-serve.exe"),
+            ),
+            "llama-serve.exe"
+        );
+        // 不在目录内则保留外部路径，不强求把程序搬进 root。
+        assert_eq!(
+            relative_to_root(Path::new("runtimes/a"), Path::new("opt/llama/llama-server")),
+            "opt/llama/llama-server"
+        );
+    }
+
+    #[test]
+    fn runtime_ids_stay_unique_for_duplicate_names() {
+        use crate::runtimes::{unique_id, RuntimeEntry};
+        let existing: Vec<RuntimeEntry> = serde_json::from_str(
+            r#"[{"id":"llama-cpp","name":"llama.cpp","root":"F:/x","exe":"llama-serve.exe"}]"#,
+        )
+        .expect("最小条目应可解析");
+        assert_eq!(unique_id("llama.cpp", &existing), "llama-cpp-2");
+        assert_eq!(unique_id("ik llama", &existing), "ik-llama");
+        // 纯中文名会退化成固定前缀，仍必须唯一。
+        assert_eq!(unique_id("本地构建", &existing), "runtime");
+    }
+
+    #[test]
+    fn runtime_adopted_name_prefers_top_folder() {
+        use crate::runtimes::adopted_name;
+        use std::path::Path;
+        assert_eq!(
+            adopted_name(
+                Path::new("runtimes/b12399-win-vulkan-x64"),
+                Path::new("runtimes/b12399-win-vulkan-x64/llama-serve.exe"),
+            ),
+            "b12399-win-vulkan-x64"
+        );
+        // 根目录取不到名字时退回可执行文件名。
+        assert_eq!(
+            adopted_name(Path::new("/"), Path::new("/llama-server")),
+            "llama-server"
+        );
+    }
+
+    #[test]
+    fn runtime_sources_have_unique_ids_and_repos() {
+        let mut ids = std::collections::HashSet::new();
+        for source in crate::sources::sources() {
+            assert!(ids.insert(source.info.id));
+            assert!(source.info.repo.contains('/'));
+            assert!(source.info.kind == "official" || source.info.kind == "fork");
+        }
+    }
+
+    #[test]
+    fn runtime_asset_labels_describe_backend() {
+        use crate::sources::asset_label;
+        assert_eq!(asset_label("llama-b1-bin-win-vulkan-x64.zip"), "Vulkan");
+        assert_eq!(
+            asset_label("llama-b1-bin-win-cuda-12.4-x64.zip"),
+            "CUDA 12.4"
+        );
+        assert_eq!(
+            asset_label("llama-b1370-windows-rocm-gfx110X-x64.zip"),
+            "ROCm gfx110X"
+        );
+        assert_eq!(
+            asset_label("ik_llama-main-b1-bin-win-cpu-x64-avx512.zip"),
+            "CPU · AVX512"
+        );
+    }
+
+    #[test]
+    fn runtime_asset_platform_filter_skips_helpers_and_wrong_arch() {
+        use crate::sources::asset_matches_platform;
+        assert!(!asset_matches_platform(
+            "cudart-llama-bin-win-cuda-12.4-x64.zip"
+        ));
+        assert!(!asset_matches_platform("llama-b1-bin-win-cpu-x64.tar.gz"));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(asset_matches_platform("llama-b1-bin-win-cpu-x64.zip"));
+            assert!(!asset_matches_platform("llama-b1-bin-ubuntu-x64.zip"));
+            assert!(!asset_matches_platform("llama-b1-bin-win-cpu-arm64.zip"));
+        }
+    }
+
+    #[test]
+    fn runtime_cudart_asset_matches_version_and_suffix() {
+        use crate::sources::{find_cudart_asset, GhAsset, GhRelease};
+        let release = GhRelease {
+            tag_name: "b1".into(),
+            name: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "llama-b1-bin-win-cuda-12.4-x64.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "llama-b1-bin-win-cuda-13.5-x64.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "cudart-llama-bin-win-cuda-12.4-x64.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            find_cudart_asset(&release, &release.assets[0]).map(|asset| asset.name.as_str()),
+            Some("cudart-llama-bin-win-cuda-12.4-x64.zip")
+        );
+        assert!(find_cudart_asset(&release, &release.assets[1]).is_none());
+    }
+
+    #[test]
+    fn runtime_install_folder_name_is_sanitized() {
+        use crate::sources::safe_folder_name;
+        assert_eq!(
+            safe_folder_name("llama-b1-bin-win-vulkan-x64.zip"),
+            "llama-b1-bin-win-vulkan-x64"
+        );
+        assert_eq!(safe_folder_name("a b:c.zip"), "a-b-c");
+    }
+
+    #[test]
+    fn runtime_store_defaults_apply_to_legacy_entries() {
+        use crate::runtimes::RuntimeStore;
+        let store: RuntimeStore = serde_json::from_str(
+            r#"{"runtimes":[{"id":"a","name":"A","root":"F:/x","exe":"llama-serve.exe"}]}"#,
+        )
+        .expect("缺省字段应可解析");
+        assert_eq!(store.schema, 1);
+        assert!(!store.classified);
+        assert_eq!(store.runtimes[0].kind, "fork");
+        assert!(!store.runtimes[0].managed);
+        assert_eq!(store.runtimes[0].backend, "");
+    }
+
+    #[test]
+    fn runtime_classification_marks_official_folders_only() {
+        use crate::runtimes::{classify_existing, RuntimeEntry, RuntimeStore};
+        fn entry(id: &str, exe: &str, kind: &str) -> RuntimeEntry {
+            RuntimeEntry {
+                id: id.to_string(),
+                name: id.to_string(),
+                family: String::new(),
+                kind: kind.to_string(),
+                root: "F:/".to_string(),
+                exe: exe.to_string(),
+                managed: false,
+                build: String::new(),
+                version_line: String::new(),
+                commit: String::new(),
+                backend: String::new(),
+                source: None,
+                added_at: 0,
+            }
+        }
+        let mut store = RuntimeStore::default();
+        store
+            .runtimes
+            .push(entry("llama", "F:/llama/llama-server.exe", "custom"));
+        store
+            .runtimes
+            .push(entry("turbo", "F:/llama-turbo/llama-server.exe", "custom"));
+        store.runtimes.push(entry(
+            "cpp",
+            "D:/src/llama.cpp/build/bin/llama-server.exe",
+            "custom",
+        ));
+        store
+            .runtimes
+            .push(entry("fork", "F:/llama/llama-server.exe", "fork"));
+        classify_existing(&mut store);
+        assert_eq!(store.runtimes[0].kind, "official");
+        assert_eq!(store.runtimes[0].family, "llama.cpp");
+        assert_eq!(store.runtimes[1].kind, "custom");
+        assert_eq!(store.runtimes[2].kind, "official");
+        assert_eq!(store.runtimes[3].kind, "fork");
     }
 }

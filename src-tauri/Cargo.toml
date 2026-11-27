@@ -56,6 +56,18 @@ portable-pty = "0.8"
 # 线程 Drop）；Linux display=true 的 Drop 还会 unwrap D-Bus 调用，故销毁用
 # catch_unwind 兜住。
 keepawake = "0.6.1"
+# B 阶段：从内置来源（官方 + 社区分支）下载运行时并按 zip 解压。两者都已作为
+# tauri-plugin-updater 的传递依赖锁定在 Cargo.lock（reqwest 0.13.4 / zip 4.6.1），
+# 此处提升为直接依赖，不新增 crate 下载；TLS 复用 updater 已启用的 rustls + ring。
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider"] }
+# 只解压不压缩：deflate-flate2 用 flate2；zip 的 deflate 总开会拖入 zopfli / zlib-rs。
+# flate2 需显式选后端（其默认特性不随 zip 传递），rust_backend = miniz_oxide，已在锁内。
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# reqwest 的 rustls-no-provider 要求进程先安装 CryptoProvider；updater 只在检查更新时
+# 安装，下载运行时可能早于它。此处直接安装 ring provider（rustls/ring 已被 updater 启用，
+# 同一版本、同一 feature，无新增下载）。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 # 仅用于 Job Object 内核级守护（KILL_ON_JOB_CLOSE）与控制台 CTRL_C_EVENT 优雅退出信号。
