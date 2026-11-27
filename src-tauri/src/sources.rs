@@ -8,8 +8,9 @@
 //! - 解压失败 / 中断时清理临时目录，不留半成品。
 
 use crate::runtimes::{
-    display_path, install_root, load_store, probe_version, relative_to_root, save_store,
+    display_path, install_root, load_store_checked, probe_version, relative_to_root, save_store,
     scan_candidates, store_path, unique_id, RuntimeEntry, RuntimeSource, RuntimeView,
+    RUNTIME_STORE_LOCK,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
@@ -25,7 +26,13 @@ const GITHUB_API: &str = "https://api.github.com";
 const USER_AGENT: &str = "oh-my-llama";
 const PROGRESS_EVENT: &str = "runtime-install://progress";
 const MAX_RELEASES: usize = 6;
+const FETCH_PER_PAGE: usize = 15;
 const CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// 解压安全边界（防 Zip Bomb）：单文件上限 4 GiB、总解压上限 8 GiB、最多 8192 个条目。
+const MAX_ZIP_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 8192;
 
 type ReleaseCache = HashMap<&'static str, (Instant, Vec<GhRelease>)>;
 
@@ -33,8 +40,21 @@ type ReleaseCache = HashMap<&'static str, (Instant, Vec<GhRelease>)>;
 /// 也避开未登录 60 次/小时的限流。只活在内存里，不做磁盘缓存。
 static RELEASE_CACHE: Mutex<Option<ReleaseCache>> = Mutex::new(None);
 
-/// 当前安装的取消旗标。前端同一时间只允许一个安装，故全局单个即可。
+/// 当前安装的取消旗标。同一时间只允许一个安装，并发请求会被明确拒绝。
 static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// 本机 GPU 推荐后端与摘要（进程期内硬件不变，探测一次即可）。
+static HARDWARE_INFO: LazyLock<(Vec<String>, String)> = LazyLock::new(detect_gpu_hardware);
+
+struct InstallSlotGuard;
+
+impl Drop for InstallSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = INSTALL_CANCEL.lock() {
+            *guard = None;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct SourceInfo {
@@ -47,9 +67,9 @@ pub struct SourceInfo {
 
 pub(crate) struct SourceDef {
     pub(crate) info: SourceInfo,
-    /// 非空时只保留以这些后缀结尾的资产：ik 的发布有 160+ 个按 CPU 指令集
-    /// 切分的包，全铺出来无法选择，这里只留通用 AVX2 / AVX512 与 CUDA 13.3。
-    pub(crate) asset_allow: &'static [&'static str],
+    /// `ik` 等发布含上百个按 CPU 指令集切分的包；为空表示全收（仅按平台过滤），
+    /// 非空时走模式白名单过滤。
+    pub(crate) filter_ik: bool,
 }
 
 const SOURCES: &[SourceDef] = &[
@@ -61,7 +81,7 @@ const SOURCES: &[SourceDef] = &[
             family: "llama.cpp",
             kind: "official",
         },
-        asset_allow: &[],
+        filter_ik: false,
     },
     SourceDef {
         info: SourceInfo {
@@ -71,7 +91,7 @@ const SOURCES: &[SourceDef] = &[
             family: "BeeLlama",
             kind: "fork",
         },
-        asset_allow: &[],
+        filter_ik: false,
     },
     SourceDef {
         info: SourceInfo {
@@ -81,7 +101,7 @@ const SOURCES: &[SourceDef] = &[
             family: "llama.cpp ROCm",
             kind: "fork",
         },
-        asset_allow: &[],
+        filter_ik: false,
     },
     SourceDef {
         info: SourceInfo {
@@ -91,11 +111,7 @@ const SOURCES: &[SourceDef] = &[
             family: "ik_llama.cpp",
             kind: "fork",
         },
-        asset_allow: &[
-            "-bin-win-cpu-x64-avx2.zip",
-            "-bin-win-cpu-x64-avx512.zip",
-            "-bin-win-cuda-13.3-x64-x86_64_v3-avx2.zip",
-        ],
+        filter_ik: true,
     },
 ];
 
@@ -111,6 +127,8 @@ fn find_source(id: &str) -> Option<&'static SourceDef> {
 pub struct RuntimeSourcesView {
     pub sources: Vec<SourceInfo>,
     pub install_root: String,
+    pub recommended_backends: Vec<String>,
+    pub gpu_summary: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +136,7 @@ pub struct AssetView {
     pub name: String,
     pub label: String,
     pub size: u64,
+    pub extra_size: u64,
     pub url: String,
     pub backend: String,
     pub recommended: bool,
@@ -140,6 +159,14 @@ pub struct InstallProgress {
     pub phase: String,
     pub received: u64,
     pub total: u64,
+    pub step: u32,
+    pub steps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallRuntimeResult {
+    pub runtime: RuntimeView,
+    pub warning: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,12 +191,214 @@ pub(crate) struct GhRelease {
     pub(crate) assets: Vec<GhAsset>,
 }
 
+/// 探测本机 GPU 硬件并产出推荐后端：
+/// 1. 优先复用已有 NVML 实例检测 NVIDIA；
+/// 2. 未命中时在 Windows 下读取显示适配器注册表（VEN_10DE / VEN_1002 / VEN_8086）；
+/// 3. 无独显时推荐 CPU。
+fn detect_gpu_hardware() -> (Vec<String>, String) {
+    let nvml_names = crate::metrics::nvidia_gpu_names();
+    if !nvml_names.is_empty() {
+        let mut unique = Vec::new();
+        for name in nvml_names {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
+        }
+        return (vec!["CUDA".to_string()], unique.join(", "));
+    }
+
+    #[cfg(windows)]
+    {
+        let (vendors, names) = detect_windows_display_adapters();
+        if vendors.nvidia {
+            let summary = if names.is_empty() {
+                "NVIDIA GPU".to_string()
+            } else {
+                names.join(", ")
+            };
+            return (vec!["CUDA".to_string()], summary);
+        }
+        if vendors.amd || vendors.intel {
+            let summary = if names.is_empty() {
+                if vendors.amd {
+                    "AMD GPU".to_string()
+                } else {
+                    "Intel GPU".to_string()
+                }
+            } else {
+                names.join(", ")
+            };
+            return (vec!["Vulkan".to_string()], summary);
+        }
+    }
+
+    (vec!["CPU".to_string()], String::new())
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct DetectedVendors {
+    nvidia: bool,
+    amd: bool,
+    intel: bool,
+}
+
+#[cfg(windows)]
+fn detect_windows_display_adapters() -> (DetectedVendors, Vec<String>) {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+        KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE,
+    };
+
+    const DISPLAY_CLASS_KEY: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_sz(key: HKEY, value_name: &str) -> Option<String> {
+        let name = wide(value_name);
+        let mut kind = 0u32;
+        let mut bytes = 0u32;
+        // SAFETY: key 有效；name 为 NUL 结尾 UTF-16；lpData 为空用于查询长度。
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut bytes,
+            )
+        };
+        if rc != ERROR_SUCCESS || bytes == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+        // SAFETY: buf 容量至少为 bytes 字节。
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf16(&buf).ok()
+    }
+
+    let sub_key = wide(DISPLAY_CLASS_KEY);
+    let mut class_key: HKEY = std::ptr::null_mut();
+    // SAFETY: sub_key 为 NUL 结尾 UTF-16，class_key 仅在 ERROR_SUCCESS 时有效。
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            sub_key.as_ptr(),
+            0,
+            KEY_ENUMERATE_SUB_KEYS,
+            &mut class_key,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return (DetectedVendors::default(), Vec::new());
+    }
+
+    let mut vendors = DetectedVendors::default();
+    let mut names: Vec<String> = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name_buf = [0u16; 256];
+        let mut name_len = name_buf.len() as u32;
+        // SAFETY: class_key 来自成功的 RegOpenKeyExW；name_buf 与 name_len 对应有效。
+        let rc = unsafe {
+            RegEnumKeyExW(
+                class_key,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        index += 1;
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc != ERROR_SUCCESS {
+            continue;
+        }
+        let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        // 只读 4 位数字适配器子键（0000、0001…），跳过 Properties 等非设备键。
+        if sub_name.len() != 4 || !sub_name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let sub_wide = wide(&sub_name);
+        let mut dev_key: HKEY = std::ptr::null_mut();
+        // SAFETY: class_key 与 sub_wide 均有效。
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                class_key,
+                sub_wide.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut dev_key,
+            )
+        };
+        if open_rc != ERROR_SUCCESS {
+            continue;
+        }
+        let match_id = read_reg_sz(dev_key, "MatchingDeviceId")
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let driver_desc = read_reg_sz(dev_key, "DriverDesc").unwrap_or_default();
+        // SAFETY: dev_key 来自成功的 RegOpenKeyExW，此处关闭一次。
+        unsafe { RegCloseKey(dev_key) };
+
+        let matched_vendor = if match_id.contains("VEN_10DE") {
+            vendors.nvidia = true;
+            true
+        } else if match_id.contains("VEN_1002") {
+            vendors.amd = true;
+            true
+        } else if match_id.contains("VEN_8086") {
+            vendors.intel = true;
+            true
+        } else {
+            false
+        };
+        if matched_vendor {
+            let trimmed = driver_desc.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    // SAFETY: class_key 来自成功的 RegOpenKeyExW，此处关闭一次。
+    unsafe { RegCloseKey(class_key) };
+    (vendors, names)
+}
+
 #[tauri::command]
 pub fn list_runtime_sources() -> Result<RuntimeSourcesView, String> {
     let root = install_root()?;
+    let (recommended_backends, gpu_summary) = &*HARDWARE_INFO;
     Ok(RuntimeSourcesView {
         sources: sources().iter().map(|def| def.info).collect(),
         install_root: display_path(&root),
+        recommended_backends: recommended_backends.clone(),
+        gpu_summary: gpu_summary.clone(),
     })
 }
 
@@ -177,17 +406,18 @@ pub fn list_runtime_sources() -> Result<RuntimeSourcesView, String> {
 pub async fn list_source_releases(source_id: String) -> Result<Vec<ReleaseView>, String> {
     let def = find_source(&source_id).ok_or_else(|| "未知的版本来源。".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
+        let (recommended_backends, _) = &*HARDWARE_INFO;
         if let Some(releases) = cache_read(def.info.id) {
-            return Ok::<_, String>(release_views(def, releases));
+            return Ok::<_, String>(release_views(def, releases, recommended_backends));
         }
         match fetch_releases(def.info.repo) {
             Ok(releases) => {
                 cache_write(def.info.id, &releases);
-                Ok(release_views(def, releases))
+                Ok(release_views(def, releases, recommended_backends))
             }
             // 限流/断网时退回过期缓存：列表可能旧几分钟，但比直接拒绝可用。
             Err(err) => match cache_read_stale(def.info.id) {
-                Some(releases) => Ok(release_views(def, releases)),
+                Some(releases) => Ok(release_views(def, releases, recommended_backends)),
                 None => Err(err),
             },
         }
@@ -236,20 +466,23 @@ pub async fn install_runtime(
     tag: String,
     asset_name: String,
     parent_dir: String,
-) -> Result<RuntimeView, String> {
+) -> Result<InstallRuntimeResult, String> {
     let def = find_source(&source_id).ok_or_else(|| "未知的版本来源。".to_string())?;
-    // 旗标在进入阻塞线程前注册：用户点开下载立刻取消也不会漏掉。
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = INSTALL_CANCEL.lock() {
+    {
+        let mut guard = INSTALL_CANCEL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
+            return Err("已有版本正在下载安装中，请等待当前任务完成或取消后再试。".to_string());
+        }
         *guard = Some(cancel.clone());
     }
+    let _slot_guard = InstallSlotGuard;
     let joined = tauri::async_runtime::spawn_blocking(move || {
         install_blocking(app, def, &tag, &asset_name, &parent_dir, &cancel)
     })
     .await;
-    if let Ok(mut guard) = INSTALL_CANCEL.lock() {
-        *guard = None;
-    }
     joined.map_err(|err| format!("安装失败：{err}"))?
 }
 
@@ -261,19 +494,34 @@ fn ensure_tls_provider() {
 
 /// 与自动更新共用同一个代理设置：GitHub 在部分网络下必须走代理，
 /// 让用户在设置里填一次即可，不额外加一套下载代理配置。
-fn with_proxy(
-    builder: reqwest::blocking::ClientBuilder,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
+fn resolve_proxy() -> Result<Option<reqwest::Proxy>, String> {
     let Ok(app_data) = crate::resolve_app_data() else {
-        return Ok(builder);
+        return Ok(None);
     };
     let proxy = crate::load_settings(&app_data).update_proxy;
     let proxy = proxy.trim();
     if proxy.is_empty() {
-        return Ok(builder);
+        return Ok(None);
     }
-    let proxy = reqwest::Proxy::all(proxy).map_err(|err| format!("代理地址无效：{err}"))?;
-    Ok(builder.proxy(proxy))
+    reqwest::Proxy::all(proxy)
+        .map(Some)
+        .map_err(|err| format!("代理地址无效：{err}"))
+}
+
+fn with_proxy(
+    builder: reqwest::blocking::ClientBuilder,
+) -> Result<reqwest::blocking::ClientBuilder, String> {
+    match resolve_proxy()? {
+        Some(proxy) => Ok(builder.proxy(proxy)),
+        None => Ok(builder),
+    }
+}
+
+fn with_async_proxy(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder, String> {
+    match resolve_proxy()? {
+        Some(proxy) => Ok(builder.proxy(proxy)),
+        None => Ok(builder),
+    }
 }
 
 fn api_client() -> Result<reqwest::blocking::Client, String> {
@@ -286,12 +534,13 @@ fn api_client() -> Result<reqwest::blocking::Client, String> {
         .map_err(|err| format!("初始化网络客户端失败：{err}"))
 }
 
-fn download_client() -> Result<reqwest::blocking::Client, String> {
+fn download_client() -> Result<reqwest::Client, String> {
     ensure_tls_provider();
-    // 下载不设总超时：大包可能跑几分钟，只限制连接阶段。
-    with_proxy(reqwest::blocking::Client::builder())?
+    // 大包总耗时可能几分钟，不设总 timeout；用 read_timeout 防止连接静默卡死。
+    with_async_proxy(reqwest::Client::builder())?
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
         .build()
         .map_err(|err| format!("初始化下载客户端失败：{err}"))
 }
@@ -318,7 +567,7 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
 }
 
 fn fetch_releases(repo: &str) -> Result<Vec<GhRelease>, String> {
-    let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page={MAX_RELEASES}");
+    let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page={FETCH_PER_PAGE}");
     get_json(&url)
 }
 
@@ -334,7 +583,11 @@ fn fetch_release(repo: &str, tag: &str) -> Result<GhRelease, String> {
     get_json(&url)
 }
 
-fn release_views(def: &SourceDef, releases: Vec<GhRelease>) -> Vec<ReleaseView> {
+fn release_views(
+    def: &SourceDef,
+    releases: Vec<GhRelease>,
+    recommended_backends: &[String],
+) -> Vec<ReleaseView> {
     let mut views = Vec::new();
     for release in releases {
         if release.draft {
@@ -344,21 +597,28 @@ fn release_views(def: &SourceDef, releases: Vec<GhRelease>) -> Vec<ReleaseView> 
             .assets
             .iter()
             .filter(|asset| asset_allowed(def, &asset.name) && asset_matches_platform(&asset.name))
-            .map(|asset| AssetView {
-                name: asset.name.clone(),
-                label: asset_label(&asset.name),
-                size: asset.size,
-                url: asset.browser_download_url.clone(),
-                backend: asset_backend(&asset.name),
-                recommended: is_recommended_asset(&asset.name),
+            .map(|asset| {
+                let extra_size = find_cudart_asset(&release, asset)
+                    .map(|extra| extra.size)
+                    .unwrap_or(0);
+                AssetView {
+                    name: asset.name.clone(),
+                    label: asset_label(&asset.name),
+                    size: asset.size,
+                    extra_size,
+                    url: asset.browser_download_url.clone(),
+                    backend: asset_backend(&asset.name),
+                    recommended: is_recommended_asset(&asset.name, recommended_backends),
+                }
             })
             .collect();
         if assets.is_empty() {
             continue;
         }
         assets.sort_by(|a, b| {
-            asset_rank(&a.name)
-                .cmp(&asset_rank(&b.name))
+            b.recommended
+                .cmp(&a.recommended)
+                .then_with(|| asset_rank(&a.name).cmp(&asset_rank(&b.name)))
                 .then_with(|| a.name.cmp(&b.name))
         });
         views.push(ReleaseView {
@@ -375,8 +635,36 @@ fn release_views(def: &SourceDef, releases: Vec<GhRelease>) -> Vec<ReleaseView> 
     views
 }
 
+pub(crate) fn ik_asset_allowed(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("-cpu-") {
+        return (lower.contains("-x64-")
+            && (lower.ends_with("-avx2.zip") || lower.ends_with("-avx512.zip")))
+            || lower.ends_with("-arm64.zip");
+    }
+    if lower.contains("-cuda-") {
+        return lower.ends_with("-x64.zip")
+            || (lower.contains("-x64-") && (lower.contains("-avx2") || lower.contains("-avx512")));
+    }
+    lower.contains("-vulkan-") || lower.contains("-rocm-") || lower.contains("-sycl-")
+}
+
 fn asset_allowed(def: &SourceDef, name: &str) -> bool {
-    def.asset_allow.is_empty() || def.asset_allow.iter().any(|suffix| name.ends_with(suffix))
+    !def.filter_ik || ik_asset_allowed(name)
+}
+
+fn has_32bit_arch_token(lower: &str) -> bool {
+    let tokens: Vec<&str> = lower.split(['-', '.']).collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if matches!(*tok, "win32" | "i386" | "i686") {
+            return true;
+        }
+        // `x86` 作为独立段出现（且不是 `x86-64`、`x86_64`）视为 32 位构建。
+        if *tok == "x86" && tokens.get(idx + 1).copied() != Some("64") {
+            return true;
+        }
+    }
+    false
 }
 
 /// 当前平台可用的主安装包：zip、非 cudart 附属包、匹配 OS 与架构。
@@ -389,35 +677,58 @@ pub(crate) fn asset_matches_platform(name: &str) -> bool {
     if lower.contains("cudart") || lower.contains("qualification-") {
         return false;
     }
-    if cfg!(target_os = "windows") && !lower.contains("win") {
+    if has_32bit_arch_token(&lower) {
         return false;
     }
-    if cfg!(target_os = "linux") && !(lower.contains("ubuntu") || lower.contains("linux")) {
+    let tokens: Vec<&str> = lower.split(['-', '_', '.']).collect();
+    let has_tok = |target: &str| tokens.contains(&target);
+    let is_win = has_tok("win") || has_tok("windows") || has_tok("win64");
+    let is_linux = has_tok("ubuntu") || has_tok("linux");
+    let is_macos = has_tok("macos") || has_tok("darwin");
+
+    if cfg!(target_os = "windows") && (!is_win || is_macos || is_linux) {
         return false;
     }
-    if cfg!(target_os = "macos") && !lower.contains("macos") {
+    if cfg!(target_os = "linux") && (!is_linux || is_macos) {
         return false;
     }
-    let asset_arm = lower.contains("arm64") || lower.contains("aarch64");
+    if cfg!(target_os = "macos") && !is_macos {
+        return false;
+    }
+    let asset_arm = has_tok("arm64") || has_tok("aarch64");
     asset_arm == cfg!(target_arch = "aarch64")
 }
 
-fn is_recommended_asset(name: &str) -> bool {
+pub(crate) fn is_recommended_asset(name: &str, recommended_backends: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("cpu") && !lower.contains("arm64") && !lower.contains("aarch64")
+    let asset_arm = lower.contains("arm64") || lower.contains("aarch64");
+    if asset_arm != cfg!(target_arch = "aarch64") {
+        return false;
+    }
+    let backend = asset_backend(name).to_ascii_lowercase();
+    if backend.is_empty() {
+        return false;
+    }
+    recommended_backends.iter().any(|rec| {
+        let target = rec.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        backend == target || backend.starts_with(&format!("{target} "))
+    })
 }
 
 fn asset_rank(name: &str) -> u8 {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("cpu") {
+    if lower.contains("cuda") {
         0
     } else if lower.contains("vulkan") {
         1
-    } else if lower.contains("cuda") {
-        2
     } else if lower.contains("rocm") || lower.contains("hip") {
-        3
+        2
     } else if lower.contains("sycl") {
+        3
+    } else if lower.contains("cpu") {
         4
     } else {
         5
@@ -470,16 +781,13 @@ pub(crate) fn asset_label(name: &str) -> String {
     if lower.contains("arm64") || lower.contains("aarch64") {
         extras.push("ARM64");
     }
-    let mut label = if backend.is_empty() {
-        "通用".to_string()
-    } else {
-        backend
-    };
-    if !extras.is_empty() {
-        label.push_str(" · ");
-        label.push_str(&extras.join(" · "));
+    if backend.is_empty() {
+        return extras.join(" · ");
     }
-    label
+    if extras.is_empty() {
+        return backend;
+    }
+    format!("{backend} · {}", extras.join(" · "))
 }
 
 /// 同名 CUDA 主包对应的 cudart 附属包（官方、BeeLlama、ik 的命名都能对上）。
@@ -498,7 +806,8 @@ pub(crate) fn find_cudart_asset<'a>(release: &'a GhRelease, main: &GhAsset) -> O
         .trim_start_matches('-')
         .trim_end_matches(".zip");
     let marker = format!("cuda-{version}");
-    release.assets.iter().find(|asset| {
+
+    let exact = release.assets.iter().find(|asset| {
         let lower = asset.name.to_ascii_lowercase();
         if !lower.contains("cudart") || !lower.contains(&marker) {
             return false;
@@ -510,6 +819,28 @@ pub(crate) fn find_cudart_asset<'a>(release: &'a GhRelease, main: &GhAsset) -> O
             .trim_start_matches('-')
             .trim_end_matches(".zip");
         suffix == main_suffix
+    });
+    if exact.is_some() {
+        return exact;
+    }
+
+    // ik_llama.cpp 主包带 `-x64-x86_64_v3-avx2` 后缀，而 cudart 常仅以 `-x64.zip` 结尾。
+    let main_arch = main_suffix.split('-').next().unwrap_or("");
+    if main_arch.is_empty() {
+        return None;
+    }
+    release.assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        if !lower.contains("cudart") || !lower.contains(&marker) {
+            return false;
+        }
+        let suffix = lower
+            .split(&marker)
+            .nth(1)
+            .unwrap_or("")
+            .trim_start_matches('-')
+            .trim_end_matches(".zip");
+        suffix == main_arch && main_suffix.starts_with(&format!("{suffix}-"))
     })
 }
 
@@ -555,47 +886,75 @@ fn verify_github_url(repo: &str, url: &str) -> Result<(), String> {
 }
 
 fn download_to(
-    client: &reqwest::blocking::Client,
+    client: &reqwest::Client,
     url: &str,
     dest: &Path,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
-    let mut response = client
-        .get(url)
-        .send()
-        .map_err(|err| format!("下载失败：{err}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败（HTTP {}）。", response.status()));
+    tauri::async_runtime::block_on(async {
+        let mut response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|err| format!("下载失败：{err}"))?;
+        if !response.status().is_success() {
+            return Err(format!("下载失败（HTTP {}）。", response.status()));
+        }
+        let total = response.content_length().unwrap_or(0);
+        let mut file = fs::File::create(dest).map_err(|err| format!("创建下载文件失败：{err}"))?;
+        let mut received = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消安装。".to_string());
+            }
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|err| format!("下载中断：{err}"))?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            file.write_all(&chunk)
+                .map_err(|err| format!("写入下载文件失败：{err}"))?;
+            received += chunk.len() as u64;
+            on_progress(received, total);
+        }
+        file.flush()
+            .map_err(|err| format!("写入下载文件失败：{err}"))?;
+        if total > 0 && received != total {
+            return Err(format!(
+                "下载不完整：预期 {total} 字节，实际接收 {received} 字节。"
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn extract_zip_with_limits(
+    zip_path: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    let file = fs::File::open(zip_path).map_err(|err| format!("打开压缩包失败：{err}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|err| format!("无法读取压缩包：{err}"))?;
+    if archive.len() > max_entries {
+        return Err(format!(
+            "压缩包条目数（{}）超过安全上限（{}）。",
+            archive.len(),
+            max_entries
+        ));
     }
-    let total = response.content_length().unwrap_or(0);
-    let mut file = fs::File::create(dest).map_err(|err| format!("创建下载文件失败：{err}"))?;
+
+    let mut total_written = 0u64;
     let mut buffer = [0u8; 64 * 1024];
-    let mut received = 0u64;
-    loop {
+    for index in 0..archive.len() {
         if cancel.load(Ordering::Relaxed) {
             return Err("已取消安装。".to_string());
         }
-        let read = response
-            .read(&mut buffer)
-            .map_err(|err| format!("下载中断：{err}"))?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read])
-            .map_err(|err| format!("写入下载文件失败：{err}"))?;
-        received += read as u64;
-        on_progress(received, total);
-    }
-    file.flush()
-        .map_err(|err| format!("写入下载文件失败：{err}"))?;
-    Ok(())
-}
-
-fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
-    let file = fs::File::open(zip_path).map_err(|err| format!("打开压缩包失败：{err}"))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|err| format!("无法读取压缩包：{err}"))?;
-    for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
             .map_err(|err| format!("读取压缩包条目失败：{err}"))?;
@@ -608,11 +967,36 @@ fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
             fs::create_dir_all(&out).map_err(|err| format!("创建目录失败：{err}"))?;
             continue;
         }
+        if entry.size() > max_entry_bytes {
+            return Err(format!("压缩包单文件大小超限：{}", relative.display()));
+        }
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent).map_err(|err| format!("创建目录失败：{err}"))?;
         }
         let mut target = fs::File::create(&out).map_err(|err| format!("创建文件失败：{err}"))?;
-        std::io::copy(&mut entry, &mut target).map_err(|err| format!("解压文件失败：{err}"))?;
+        let mut entry_written = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消安装。".to_string());
+            }
+            let read = entry
+                .read(&mut buffer)
+                .map_err(|err| format!("解压文件失败：{err}"))?;
+            if read == 0 {
+                break;
+            }
+            entry_written = entry_written.saturating_add(read as u64);
+            total_written = total_written.saturating_add(read as u64);
+            if entry_written > max_entry_bytes {
+                return Err(format!("压缩包单文件实际大小超限：{}", relative.display()));
+            }
+            if total_written > max_total_bytes {
+                return Err("压缩包总解压体积超过安全上限，已中止。".to_string());
+            }
+            target
+                .write_all(&buffer[..read])
+                .map_err(|err| format!("解压文件失败：{err}"))?;
+        }
         // zip 不带执行位的话，Linux / macOS 上解出来的 llama-server 直接跑不了。
         #[cfg(unix)]
         if let Some(mode) = entry.unix_mode() {
@@ -656,40 +1040,28 @@ fn subdirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// 压缩包里可能多一层以 build 命名的目录；先看根，再向下找两层。
+/// 压缩包里可能多一层以 build 命名的目录；scan_candidates 已覆盖根与 2 层子目录。
 fn find_server_exe(root: &Path) -> Option<PathBuf> {
-    if let Some(hit) = scan_candidates(root).into_iter().next() {
-        return Some(hit);
-    }
-    let level_one = subdirs(root);
-    for dir in &level_one {
-        if let Some(hit) = scan_candidates(dir).into_iter().next() {
-            return Some(hit);
-        }
-    }
-    for dir in &level_one {
-        for sub in subdirs(dir) {
-            if let Some(hit) = scan_candidates(&sub).into_iter().next() {
-                return Some(hit);
-            }
-        }
-    }
-    None
+    scan_candidates(root).into_iter().next()
 }
 
 struct ProgressSink {
     app: tauri::AppHandle,
     source_id: String,
     asset: String,
+    step: u32,
+    steps: u32,
     last: Instant,
 }
 
 impl ProgressSink {
-    fn new(app: tauri::AppHandle, source_id: &str, asset: &str) -> Self {
+    fn new(app: tauri::AppHandle, source_id: &str, asset: &str, step: u32, steps: u32) -> Self {
         Self {
             app,
             source_id: source_id.to_string(),
             asset: asset.to_string(),
+            step,
+            steps,
             // 首帧立刻发，之后按 200ms 节流。
             last: Instant::now() - Duration::from_secs(1),
         }
@@ -708,6 +1080,8 @@ impl ProgressSink {
                 phase: "download".to_string(),
                 received,
                 total,
+                step: self.step,
+                steps: self.steps,
             },
         );
     }
@@ -721,6 +1095,8 @@ impl ProgressSink {
                 phase: phase.to_string(),
                 received: 0,
                 total: 0,
+                step: self.step,
+                steps: self.steps,
             },
         );
     }
@@ -733,7 +1109,7 @@ fn install_blocking(
     asset_name: &str,
     parent_dir: &str,
     cancel: &AtomicBool,
-) -> Result<RuntimeView, String> {
+) -> Result<InstallRuntimeResult, String> {
     if parent_dir.trim().is_empty() {
         return Err("请选择安装位置。".to_string());
     }
@@ -753,7 +1129,7 @@ fn install_with_cancel(
     asset_name: &str,
     parent: &Path,
     cancel: &AtomicBool,
-) -> Result<RuntimeView, String> {
+) -> Result<InstallRuntimeResult, String> {
     let release = match cache_read(def.info.id)
         .and_then(|releases| releases.into_iter().find(|release| release.tag_name == tag))
     {
@@ -774,6 +1150,9 @@ fn install_with_cancel(
     }
     verify_github_url(def.info.repo, &main.browser_download_url)?;
     let cudart = find_cudart_asset(&release, &main).cloned();
+    if let Some(ref extra) = cudart {
+        verify_github_url(def.info.repo, &extra.browser_download_url)?;
+    }
 
     let temp = parent.join(format!(
         ".oh-my-llama-install-{}",
@@ -809,16 +1188,18 @@ fn install_into(
     cudart: Option<&GhAsset>,
     dirs: InstallDirs<'_>,
     cancel: &AtomicBool,
-) -> Result<RuntimeView, String> {
+) -> Result<InstallRuntimeResult, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
     }
+    let steps: u32 = if cudart.is_some() { 2 } else { 1 };
     let extract = dirs.temp.join("extract");
     fs::create_dir_all(&extract).map_err(|err| format!("创建解压目录失败：{err}"))?;
     let client = download_client()?;
 
     let main_zip = dirs.temp.join("main.zip");
-    let mut sink = ProgressSink::new(app.clone(), def.info.id, &main.name);
+    let mut sink = ProgressSink::new(app.clone(), def.info.id, &main.name, 1, steps);
+    sink.emit(0, main.size);
     download_to(
         &client,
         &main.browser_download_url,
@@ -830,7 +1211,17 @@ fn install_into(
         return Err("已取消安装。".to_string());
     }
     sink.phase("extract");
-    extract_zip(&main_zip, &extract)?;
+    extract_zip_with_limits(
+        &main_zip,
+        &extract,
+        cancel,
+        MAX_ZIP_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+        MAX_ZIP_ENTRIES,
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消安装。".to_string());
+    }
 
     let exe = find_server_exe(&extract).ok_or_else(|| {
         "压缩包中未找到 llama-serve / llama-server；可先解压，再用「登记本地版本」指定启动程序。"
@@ -842,8 +1233,12 @@ fn install_into(
         .to_path_buf();
 
     if let Some(extra) = cudart {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消安装。".to_string());
+        }
         let cudart_zip = dirs.temp.join("cudart.zip");
-        let mut sink = ProgressSink::new(app.clone(), def.info.id, &extra.name);
+        let mut sink = ProgressSink::new(app.clone(), def.info.id, &extra.name, 2, steps);
+        sink.emit(0, extra.size);
         download_to(
             &client,
             &extra.browser_download_url,
@@ -851,13 +1246,26 @@ fn install_into(
             cancel,
             &mut |received, total| sink.emit(received, total),
         )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消安装。".to_string());
+        }
         sink.phase("extract");
         // DLL 必须与 exe 同级：先解到临时目录，再拍平复制——不同来源的 cudart zip
         // 可能多包一层目录，直接解到 exe 旁边会让 DLL 找不到。
         let cudart_dir = dirs.temp.join("cudart");
         fs::create_dir_all(&cudart_dir)
             .map_err(|err| format!("创建 CUDA 运行时目录失败：{err}"))?;
-        extract_zip(&cudart_zip, &cudart_dir)?;
+        extract_zip_with_limits(
+            &cudart_zip,
+            &cudart_dir,
+            cancel,
+            MAX_ZIP_ENTRY_BYTES,
+            MAX_ZIP_TOTAL_BYTES,
+            MAX_ZIP_ENTRIES,
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消安装。".to_string());
+        }
         copy_files_flat(&cudart_dir, &exe_root)?;
     }
 
@@ -883,14 +1291,26 @@ fn install_into(
     let final_dir = unique_dir(dirs.parent, &safe_folder_name(&main.name));
     fs::rename(&package_root, &final_dir).map_err(|err| format!("移动安装目录失败：{err}"))?;
 
-    let outcome = (|| -> Result<RuntimeView, String> {
+    let outcome = (|| -> Result<InstallRuntimeResult, String> {
         let exe_path = final_dir.join(&relative_exe);
         let probe = probe_version(&exe_path);
+        let warning = if !probe.ok {
+            if probe.error.trim().is_empty() {
+                "安装完成，但启动程序自检失败，请检查是否缺少运行库。".to_string()
+            } else {
+                format!("安装完成，但启动程序自检失败：{}", probe.error)
+            }
+        } else {
+            String::new()
+        };
         let backend = asset_backend(&main.name);
 
         let app_data = crate::resolve_app_data()?;
         let store_file = store_path(&app_data);
-        let mut store = load_store(&store_file);
+        let _guard = RUNTIME_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = load_store_checked(&store_file)?;
         let mut name = format!("{} {}", def.info.name, release.tag_name);
         let label = asset_label(&main.name);
         if !label.is_empty() {
@@ -920,13 +1340,17 @@ fn install_into(
         };
         store.runtimes.push(entry.clone());
         save_store(&store_file, &store)?;
-        let sink = ProgressSink::new(app.clone(), def.info.id, &main.name);
+        drop(_guard);
+        let sink = ProgressSink::new(app.clone(), def.info.id, &main.name, steps, steps);
         sink.phase("done");
-        Ok(RuntimeView {
-            entry,
-            exe_path: display_path(&exe_path),
-            missing: false,
-            used_by: Vec::new(),
+        Ok(InstallRuntimeResult {
+            runtime: RuntimeView {
+                entry,
+                exe_path: display_path(&exe_path),
+                missing: false,
+                used_by: Vec::new(),
+            },
+            warning,
         })
     })();
     if outcome.is_err() {

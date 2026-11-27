@@ -6,7 +6,7 @@
 
 | 任务 | 文件顺序 |
 |---|---|
-| 新增 IPC 命令 | ① `src-tauri/src/lib.rs` 加 `#[tauri::command]` 并注册进 `generate_handler!` → ② 同步 `src/types.ts` → ③ 自定义 app 命令默认可用；仅插件命令需在 `src-tauri/capabilities/default.json` 显式授权 |
+| 新增 IPC 命令 | ① 在 `src-tauri/src/lib.rs`（或 `runtimes.rs` / `sources.rs` 等子模块）加 `#[tauri::command]` 并注册进 `generate_handler!` → ② 同步 `src/types.ts` → ③ 自定义 app 命令默认可用；仅插件命令需在 `src-tauri/capabilities/default.json` 显式授权 |
 | 新增配置字段 | ① `src-tauri/src/lib.rs` 的 `ServerConfig` 加字段、`default()` 给默认值（唯一真源）→ ② 同步 `src/types.ts` → ③ 前端使用 |
 | 新增/修改高级参数 | ① 改 `scripts/gen_structured_params.py` 的 PARAMS 表 → ② 仓库根目录执行 `python scripts/gen_structured_params.py` → ③ 输出 i18n skip 时，手动在 `src/i18n/messages.ts` zh/en 补 `advanced.structured.<key>` |
 | 新增 AppSettings 字段 | ① `src-tauri/src/lib.rs` 的 `AppSettings` 加字段 + `#[serde(default)]`，非平凡缺省同步改手写 `impl Default for AppSettings`（derive 会与 serde 缺省不一致，两处缺省必须同源）→ ② 同步 `src/types.ts` → ③ `src/components/SettingsDialog.tsx` 加控件 + `src/i18n/messages.ts` zh/en 补 `settings.*` 键 → ④ 写侧扩展该字段的写命令（写命令按字段分设，如 `save_settings` 签名只收 `update_proxy` 与 `auto_check_updates`），仍先 `load_settings` 取全量再落盘 |

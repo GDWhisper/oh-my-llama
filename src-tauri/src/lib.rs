@@ -143,6 +143,8 @@ pub struct ServerStatus {
     pub port: u16,
     pub host: String,
     pub url: String,
+    /// 当前受管进程启动时使用的 `llama-server` 路径；未运行/非受管时为空串。
+    pub exe_path: String,
     // ── 运行记账（后端内部状态，serde skip，不进 IPC 契约，src/types.ts 无需变动）──
     // 本应用拉起的服务地址（spawn 时写、服务收场时随 default() 清空）：受管进程在世时
     // 运行判定只看这个地址，与「当前编辑中的配置地址」解耦——运行期间改端口/换配置
@@ -169,6 +171,7 @@ impl Default for ServerStatus {
             port: 8080,
             host: String::new(),
             url: String::new(),
+            exe_path: String::new(),
             started_host: String::new(),
             started_port: 0,
             run_host: String::new(),
@@ -750,10 +753,48 @@ fn toggle_taskbar_metrics_tray(app: &AppHandle) {
 // Vec 顺序即新鲜度：索引 0 为最近一次使用，因此无需再给每条路径附 last_used_at 字段。
 const RECENT_PATHS_MAX: usize = 10;
 
-// 路径归一化去重键：Windows 下路径大小写不敏感、且 / 与 \ 常混用
-// （一键传参回填的往往是 / 分隔），不归一会攒出指向同一个文件的重复条目。
+// 路径归一化去重键：Windows 下路径大小写不敏感、且 / 与 \、冗余斜杠、`.` 段与 `\\?\`
+// 扩展路径前缀都可能同时出现，不归一会攒出重复条目或漏判 `used_by`。
 pub(crate) fn path_key(path: &str) -> String {
-    path.trim().replace('\\', "/").to_ascii_lowercase()
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut s = trimmed.replace('\\', "/");
+    if let Some(after) = s.strip_prefix("//?/") {
+        if after.len() >= 4 && after[..4].eq_ignore_ascii_case("unc/") {
+            s = format!("//{}", &after[4..]);
+        } else {
+            s = after.to_string();
+        }
+    }
+    let (prefix, rest) = if let Some(r) = s.strip_prefix("//") {
+        ("//", r.trim_start_matches('/'))
+    } else if let Some(r) = s.strip_prefix('/') {
+        ("/", r.trim_start_matches('/'))
+    } else {
+        ("", s.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return if prefix.is_empty() {
+            ".".to_string()
+        } else {
+            prefix.to_string()
+        };
+    }
+    let joined = parts.join("/");
+    let mut out = format!("{prefix}{joined}");
+    if prefix.is_empty() && parts.len() == 1 && parts[0].ends_with(':') && rest.contains('/') {
+        out.push('/');
+    }
+    out.to_ascii_lowercase()
 }
 
 /// 把 path 记为「最近用过」：命中已有条目时先摘掉再插到队首，最后截断到上限。
@@ -967,10 +1008,13 @@ pub fn run() {
             runtimes::list_runtimes,
             runtimes::detect_runtime_dir,
             runtimes::add_runtime,
+            runtimes::update_runtime,
+            runtimes::get_runtime_disk_usage,
             runtimes::remove_runtime,
             runtimes::probe_runtime,
             runtimes::probe_runtime_exe,
             runtimes::set_runtime_kind,
+            migrate_runtime_configs,
             sources::list_runtime_sources,
             sources::list_source_releases,
             sources::install_runtime,
@@ -1600,6 +1644,68 @@ fn rename_named_config_in_store(
     Ok(())
 }
 
+fn load_configs_store_checked(path: &std::path::Path) -> Result<ConfigStore, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigStore::default());
+        }
+        Err(err) => return Err(format!("读取配置文件失败: {err}")),
+    };
+    if text.trim().is_empty() {
+        return Err("配置文件为空，已拒绝覆盖。".into());
+    }
+    toml::from_str::<ConfigStore>(&text).map_err(|err| format!("解析配置文件失败: {err}"))
+}
+
+/// 批量把命名配置里引用旧版本路径的条目迁移到新路径，返回更新的配置名（排序后）。
+fn migrate_configs_in_store(
+    store: &mut ConfigStore,
+    from_exe_path: &str,
+    to_exe_path: &str,
+) -> Vec<String> {
+    let from_key = path_key(from_exe_path);
+    let to = to_exe_path.trim();
+    if from_key.is_empty() || to.is_empty() {
+        return Vec::new();
+    }
+    let mut updated = Vec::new();
+    for (name, config) in &mut store.configs {
+        if path_key(&config.llama_server_path) == from_key {
+            config.llama_server_path = to.to_string();
+            updated.push(name.clone());
+        }
+    }
+    updated.sort();
+    updated
+}
+
+#[tauri::command]
+async fn migrate_runtime_configs(
+    from_exe_path: String,
+    to_exe_path: String,
+) -> Result<Vec<String>, String> {
+    let from_key = path_key(&from_exe_path);
+    let to_trimmed = to_exe_path.trim();
+    if from_key.is_empty() || to_trimmed.is_empty() {
+        return Err("源路径或目标路径不能为空。".into());
+    }
+    if !std::path::Path::new(to_trimmed).is_file() {
+        return Err(format!("找不到目标启动程序：{to_trimmed}"));
+    }
+    if from_key == path_key(to_trimmed) {
+        return Ok(Vec::new());
+    }
+    let app_data = resolve_app_data()?;
+    let path = configs_path(&app_data);
+    let mut store = load_configs_store_checked(&path)?;
+    let updated = migrate_configs_in_store(&mut store, &from_exe_path, to_trimmed);
+    if !updated.is_empty() {
+        save_store(&path, &store)?;
+    }
+    Ok(updated)
+}
+
 /// 状态轮询的观察目标（纯函数）：本应用拉起的进程还在，就只看它启动时的地址——运行期间
 /// 改端口/换配置都改变不了运行中服务的位置，绝不能拿配置地址的探测结果去判它的死活。
 /// 没有在管进程时才看配置地址（检测该地址上的外部服务 / 下次启动的目标端口）。
@@ -1638,6 +1744,7 @@ fn settle_idle(status: &mut ServerStatus, owned_alive: bool) {
     } else {
         status.managed = false;
         status.pid = None;
+        status.exe_path.clear();
         status.started_host.clear();
         status.started_port = 0;
     }
@@ -1683,6 +1790,7 @@ fn advance_status(
             status.managed = owned_alive;
             if !owned_alive {
                 status.pid = None;
+                status.exe_path.clear();
                 // 进程已不在：started_* 不再描述任何本应用还掌控的服务。不清的话，之后
                 // 改端口/换配置的漂移分支会把这份外部结论误当成自己的服务，误写「已停止」。
                 status.started_host.clear();
@@ -1713,6 +1821,7 @@ fn advance_status(
         status.managed = owned_alive;
         if !owned_alive {
             status.pid = None;
+            status.exe_path.clear();
             // 同上：非本应用在管（进程不在）就整体清掉启动记账，只留外部结论地址。
             status.started_host.clear();
             status.started_port = 0;
@@ -1747,6 +1856,17 @@ fn stop_grace_addr(status: &ServerStatus) -> (&str, u16) {
         (status.host.as_str(), status.port)
     } else {
         (status.started_host.as_str(), status.started_port)
+    }
+}
+
+/// 供 `runtimes::remove_runtime` 查询当前受管服务进程的启动程序路径；未在管或进程已死时返回 None。
+pub(crate) async fn running_managed_server_exe(app: &AppHandle) -> Option<String> {
+    let state = app.state::<tauri::async_runtime::Mutex<ServerStatus>>();
+    let status = state.lock().await;
+    if status.managed && is_process_running(status.pid) && !status.exe_path.trim().is_empty() {
+        Some(status.exe_path.clone())
+    } else {
+        None
     }
 }
 
@@ -2032,6 +2152,7 @@ async fn start_server(app: AppHandle, config: ServerConfig) -> Result<ServerStat
         status.running = false;
         status.managed = true;
         status.pid = Some(pid);
+        status.exe_path = config.llama_server_path.clone();
         // 记下服务的启动地址：此后运行判定只看它，与编辑中的配置地址解耦。
         status.started_host = config.host.clone();
         status.started_port = config.port;
@@ -5082,5 +5203,620 @@ enabled_advanced_params = ["ctx_size"]
         assert_eq!(store.runtimes[1].kind, "custom");
         assert_eq!(store.runtimes[2].kind, "official");
         assert_eq!(store.runtimes[3].kind, "fork");
+    }
+
+    fn test_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oh-my-llama-test-{label}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    /// 构造最小可解压的无压缩（STORE）单文件 ZIP，避免在测试里引入额外 zip 压缩特性。
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let offset = out.len() as u32;
+            let len = data.len() as u32;
+            let crc = crc32_ieee(data);
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // compression = STORE
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&0u16.to_le_bytes()); // compression = STORE
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attr
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn path_key_normalizes_dot_redundant_trailing_and_unc_prefix() {
+        let expected = path_key("F:/llama/llama-server.exe");
+        assert_eq!(expected, path_key(r"\\?\F:\llama\.\llama-server.exe"));
+        assert_eq!(expected, path_key("F:\\llama\\\\.//llama-server.exe"));
+        assert_eq!(path_key("F:\\llama\\dir\\"), path_key("f:/llama/./dir"));
+        assert_eq!(
+            path_key(r"\\?\UNC\server\share\llama\"),
+            path_key("//server/share/./llama")
+        );
+        assert_eq!(path_key("F:\\"), "f:/");
+        assert_eq!(path_key("/"), "/");
+    }
+
+    #[test]
+    fn runtime_store_checked_refuses_corrupted_file_and_saves_atomically() {
+        use crate::runtimes::{load_store_checked, save_store, RuntimeEntry, RuntimeStore};
+        let dir = test_temp_dir("store");
+        let path = dir.join("runtimes.json");
+
+        // 不存在时返回空清单。
+        let fresh = load_store_checked(&path).expect("missing file should yield default store");
+        assert!(fresh.runtimes.is_empty());
+
+        // 损坏 JSON 或空文件必须报错拒绝覆盖。
+        std::fs::write(&path, "{broken json").expect("write corrupted file");
+        assert!(load_store_checked(&path).is_err());
+        std::fs::write(&path, "   ").expect("write empty file");
+        assert!(load_store_checked(&path).is_err());
+
+        // 原子写盘后无临时文件残留，且可往返读取。
+        let mut store = RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "r1".into(),
+            name: "R1".into(),
+            family: "llama.cpp".into(),
+            kind: "official".into(),
+            root: "F:/r1".into(),
+            exe: "llama-server.exe".into(),
+            managed: true,
+            build: "100".into(),
+            version_line: "version: 100 (abc)".into(),
+            commit: "abc".into(),
+            backend: "CUDA".into(),
+            source: None,
+            added_at: 1,
+        });
+        save_store(&path, &store).expect("atomic save should succeed");
+        let loaded = load_store_checked(&path).expect("saved store should load");
+        assert_eq!(loaded.runtimes, store.runtimes);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_version_line_ignores_cuda_driver_version() {
+        use crate::runtimes::parse_version_line;
+        let sample = "\
+ggml_cuda_init: found 1 CUDA devices:\n\
+CUDA Driver Version: 12.6 / Runtime Version: 12.4\n\
+version: 5412 (deadbeef)\n";
+        let parsed = parse_version_line(sample).expect("should parse real version line");
+        assert_eq!(parsed.build, "5412");
+        assert_eq!(parsed.commit, "deadbeef");
+
+        assert!(parse_version_line("CUDA Driver Version: 12.6").is_none());
+        assert!(parse_version_line("Runtime Version: 12.4").is_none());
+    }
+
+    #[test]
+    fn runtime_probe_version_checks_exit_status() {
+        use crate::runtimes::probe_version;
+        let dir = test_temp_dir("probe");
+
+        #[cfg(windows)]
+        let (fail_script, ok_script) = {
+            let fail = dir.join("fail.cmd");
+            std::fs::write(
+                &fail,
+                "@echo off\r\necho missing dll 1>&2\r\nexit /b 42\r\n",
+            )
+            .expect("write fail script");
+            let ok = dir.join("ok.cmd");
+            std::fs::write(
+                &ok,
+                "@echo off\r\necho CUDA Driver Version: 12.6\r\necho version: 5412 (cafebabe)\r\nexit /b 0\r\n",
+            )
+            .expect("write ok script");
+            (fail, ok)
+        };
+
+        #[cfg(not(windows))]
+        let (fail_script, ok_script) = {
+            use std::os::unix::fs::PermissionsExt;
+            let fail = dir.join("fail.sh");
+            std::fs::write(&fail, "#!/bin/sh\necho missing lib >&2\nexit 42\n")
+                .expect("write fail script");
+            std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let ok = dir.join("ok.sh");
+            std::fs::write(
+                &ok,
+                "#!/bin/sh\necho 'CUDA Driver Version: 12.6'\necho 'version: 5412 (cafebabe)'\nexit 0\n",
+            )
+            .expect("write ok script");
+            std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (fail, ok)
+        };
+
+        let fail_res = probe_version(&fail_script);
+        assert!(!fail_res.ok, "non-zero exit must report ok = false");
+        assert!(fail_res.error.contains("42"));
+
+        let ok_res = probe_version(&ok_script);
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.build, "5412");
+        assert_eq!(ok_res.commit, "cafebabe");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_scan_candidates_nested_and_skips_ignored_dirs() {
+        use crate::runtimes::scan_candidates;
+        let dir = test_temp_dir("scan");
+        let nested = dir.join("bin").join("Release");
+        let too_deep = dir.join("a").join("b").join("c");
+        let git_dir = dir.join(".git");
+        let cmake_dir = dir.join("CMakeFiles");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&too_deep).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(&cmake_dir).unwrap();
+
+        let hit = nested.join("llama-server.exe");
+        std::fs::write(&hit, b"").unwrap();
+        std::fs::write(too_deep.join("llama-server.exe"), b"").unwrap();
+        std::fs::write(git_dir.join("llama-server.exe"), b"").unwrap();
+        std::fs::write(cmake_dir.join("llama-server.exe"), b"").unwrap();
+
+        let found = scan_candidates(&dir);
+        assert_eq!(found, vec![hit]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_infer_backend_uses_dlls_and_path_tokens() {
+        use crate::runtimes::infer_backend;
+        let dir = test_temp_dir("backend");
+
+        let cuda_dir = dir.join("b1-cuda-12.4-x64");
+        std::fs::create_dir_all(&cuda_dir).unwrap();
+        let cuda_exe = cuda_dir.join("llama-server.exe");
+        std::fs::write(&cuda_exe, b"").unwrap();
+        std::fs::write(cuda_dir.join("ggml-cuda.dll"), b"").unwrap();
+        std::fs::write(cuda_dir.join("ggml-cpu.dll"), b"").unwrap();
+        assert_eq!(infer_backend(Some(&cuda_exe), &cuda_dir), "CUDA 12.4");
+
+        let vk_dir = dir.join("custom-vk");
+        std::fs::create_dir_all(&vk_dir).unwrap();
+        let vk_exe = vk_dir.join("llama-server.exe");
+        std::fs::write(&vk_exe, b"").unwrap();
+        std::fs::write(vk_dir.join("ggml-vulkan.dll"), b"").unwrap();
+        assert_eq!(infer_backend(Some(&vk_exe), &vk_dir), "Vulkan");
+
+        let cpu_dir = dir.join("cpu-only");
+        std::fs::create_dir_all(&cpu_dir).unwrap();
+        let cpu_exe = cpu_dir.join("llama-server.exe");
+        std::fs::write(&cpu_exe, b"").unwrap();
+        std::fs::write(cpu_dir.join("ggml-cpu-haswell.dll"), b"").unwrap();
+        assert_eq!(infer_backend(Some(&cpu_exe), &cpu_dir), "CPU");
+
+        // 含子串 `hip` 的无关目录名 `shipping` 不得误判为 HIP。
+        let ship_dir = dir.join("shipping-build");
+        std::fs::create_dir_all(&ship_dir).unwrap();
+        assert_eq!(infer_backend(None, &ship_dir), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_adopted_name_skips_generic_subfolders() {
+        use crate::runtimes::adopted_name;
+        use std::path::Path;
+        assert_eq!(
+            adopted_name(
+                Path::new("D:/src/llama.cpp/build/bin/Release"),
+                Path::new("D:/src/llama.cpp/build/bin/Release/llama-server.exe"),
+            ),
+            "llama.cpp"
+        );
+        assert_eq!(
+            adopted_name(
+                Path::new("D:/llama-vulkan/x64/Debug"),
+                Path::new("D:/llama-vulkan/x64/Debug/llama-server.exe"),
+            ),
+            "llama-vulkan"
+        );
+        assert_eq!(
+            adopted_name(
+                Path::new("F:/build"),
+                Path::new("F:/build/llama-server.exe"),
+            ),
+            "build"
+        );
+    }
+
+    #[test]
+    fn runtime_update_and_remove_enforce_validation_and_safety() {
+        use crate::runtimes::{
+            remove_runtime_in_store, update_runtime_in_store, validate_deletable_runtime_dir,
+            ProbeResult, RuntimeEntry, RuntimeStore, UpdateRuntimeInput,
+        };
+        use std::path::Path;
+
+        let dir = test_temp_dir("manage");
+        let rt1_dir = dir.join("rt1");
+        let rt2_dir = dir.join("rt2");
+        let rt1_new = dir.join("rt1-new");
+        std::fs::create_dir_all(&rt1_dir).unwrap();
+        std::fs::create_dir_all(&rt2_dir).unwrap();
+        std::fs::create_dir_all(&rt1_new).unwrap();
+        let rt1_exe = rt1_dir.join("llama-server.exe");
+        let rt2_exe = rt2_dir.join("llama-server.exe");
+        let rt1_new_exe = rt1_new.join("llama-serve.exe");
+        std::fs::write(&rt1_exe, b"").unwrap();
+        std::fs::write(&rt2_exe, b"").unwrap();
+        std::fs::write(&rt1_new_exe, b"").unwrap();
+
+        let mut store = RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "rt1".into(),
+            name: "RT1".into(),
+            family: String::new(),
+            kind: "custom".into(),
+            root: rt1_dir.to_string_lossy().replace('\\', "/"),
+            exe: "llama-server.exe".into(),
+            managed: true,
+            build: "100".into(),
+            version_line: "version: 100 (aaa)".into(),
+            commit: "aaa".into(),
+            backend: String::new(),
+            source: None,
+            added_at: 1,
+        });
+        store.runtimes.push(RuntimeEntry {
+            id: "rt2".into(),
+            name: "RT2".into(),
+            family: String::new(),
+            kind: "fork".into(),
+            root: rt2_dir.to_string_lossy().replace('\\', "/"),
+            exe: "llama-server.exe".into(),
+            managed: false,
+            build: String::new(),
+            version_line: String::new(),
+            commit: String::new(),
+            backend: String::new(),
+            source: None,
+            added_at: 2,
+        });
+
+        // 冲突路径拒绝更新。
+        let dup_err = update_runtime_in_store(
+            &mut store,
+            &UpdateRuntimeInput {
+                id: "rt1".into(),
+                name: "RT1".into(),
+                family: "llama.cpp".into(),
+                kind: "official".into(),
+                root: rt2_dir.to_string_lossy().into_owned(),
+                exe: "llama-server.exe".into(),
+                backend: "Vulkan".into(),
+            },
+            &rt2_dir,
+            &rt2_exe,
+            None,
+        );
+        assert!(dup_err.is_err());
+
+        // 重定位时失败的探测会清空旧版本残留字段。
+        let updated = update_runtime_in_store(
+            &mut store,
+            &UpdateRuntimeInput {
+                id: "rt1".into(),
+                name: "RT1 Edited".into(),
+                family: "llama.cpp".into(),
+                kind: "official".into(),
+                root: rt1_new.to_string_lossy().into_owned(),
+                exe: "llama-serve.exe".into(),
+                backend: "CUDA".into(),
+            },
+            &rt1_new,
+            &rt1_new_exe,
+            Some(ProbeResult::default()),
+        )
+        .expect("valid update should succeed");
+        assert_eq!(updated.name, "RT1 Edited");
+        assert_eq!(updated.build, "");
+        assert_eq!(updated.backend, "CUDA");
+
+        // 被配置占用时拒绝移除。
+        let configs = vec![(
+            "我的配置".into(),
+            rt1_new_exe.to_string_lossy().into_owned(),
+        )];
+        assert!(remove_runtime_in_store(&mut store, "rt1", &configs, None, false).is_err());
+
+        // 正在作为受管进程运行时拒绝移除。
+        let running = rt1_new_exe.to_string_lossy().into_owned();
+        assert!(remove_runtime_in_store(&mut store, "rt1", &[], Some(&running), true).is_err());
+
+        // 非托管条目即便传 delete_files=true 也绝不删除磁盘目录。
+        remove_runtime_in_store(&mut store, "rt2", &[], None, true)
+            .expect("unmanaged remove should succeed");
+        assert!(
+            rt2_dir.exists(),
+            "unmanaged runtime dir must remain on disk"
+        );
+
+        // 托管条目传 delete_files=true 时删除目录并移出清单。
+        remove_runtime_in_store(&mut store, "rt1", &[], None, true)
+            .expect("managed remove with delete_files should succeed");
+        assert!(!rt1_new.exists(), "managed runtime dir should be deleted");
+        assert!(store.runtimes.is_empty());
+
+        // 删除目录边界校验：拒绝空路径、相对路径、盘符根与当前工作目录。
+        assert!(validate_deletable_runtime_dir(Path::new("")).is_err());
+        assert!(validate_deletable_runtime_dir(Path::new("relative/dir")).is_err());
+        #[cfg(windows)]
+        assert!(validate_deletable_runtime_dir(Path::new("C:\\")).is_err());
+        #[cfg(not(windows))]
+        assert!(validate_deletable_runtime_dir(Path::new("/")).is_err());
+        if let Ok(cwd) = std::env::current_dir() {
+            assert!(validate_deletable_runtime_dir(&cwd).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_configs_in_store_updates_matching_configs_only() {
+        let mut store = ConfigStore::default();
+        store.configs.insert(
+            "cfg-b".into(),
+            ServerConfig {
+                llama_server_path: r"F:\llama-old\.\llama-server.exe".into(),
+                ..Default::default()
+            },
+        );
+        store.configs.insert(
+            "cfg-a".into(),
+            ServerConfig {
+                llama_server_path: "f:/llama-old/LLAMA-SERVER.EXE".into(),
+                ..Default::default()
+            },
+        );
+        store.configs.insert(
+            "cfg-other".into(),
+            ServerConfig {
+                llama_server_path: "F:/llama-other/llama-server.exe".into(),
+                ..Default::default()
+            },
+        );
+
+        let updated = migrate_configs_in_store(
+            &mut store,
+            "F:/llama-old/llama-server.exe",
+            "F:/llama-new/llama-serve.exe",
+        );
+        assert_eq!(updated, vec!["cfg-a".to_string(), "cfg-b".to_string()]);
+        assert_eq!(
+            store.configs["cfg-a"].llama_server_path,
+            "F:/llama-new/llama-serve.exe"
+        );
+        assert_eq!(
+            store.configs["cfg-b"].llama_server_path,
+            "F:/llama-new/llama-serve.exe"
+        );
+        assert_eq!(
+            store.configs["cfg-other"].llama_server_path,
+            "F:/llama-other/llama-server.exe"
+        );
+    }
+
+    #[test]
+    fn runtime_extract_zip_enforces_size_and_entry_limits() {
+        use crate::sources::extract_zip_with_limits;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = test_temp_dir("zip");
+        let zip_path = dir.join("test.zip");
+        let data = make_stored_zip(&[
+            ("sub/hello.txt", b"hello world!"),
+            ("sub/second.txt", b"1234567890"),
+        ]);
+        std::fs::write(&zip_path, data).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 单文件超限拒绝。
+        let out_small_entry = dir.join("out1");
+        assert!(
+            extract_zip_with_limits(&zip_path, &out_small_entry, &cancel, 5, 1024, 10).is_err()
+        );
+
+        // 总大小超限拒绝。
+        let out_small_total = dir.join("out2");
+        assert!(
+            extract_zip_with_limits(&zip_path, &out_small_total, &cancel, 1024, 15, 10).is_err()
+        );
+
+        // 条目数超限拒绝。
+        let out_small_count = dir.join("out3");
+        assert!(
+            extract_zip_with_limits(&zip_path, &out_small_count, &cancel, 1024, 1024, 1).is_err()
+        );
+
+        // 正常范围内成功解压。
+        let out_ok = dir.join("out_ok");
+        extract_zip_with_limits(&zip_path, &out_ok, &cancel, 1024, 1024, 10)
+            .expect("valid zip within limits should extract");
+        assert_eq!(
+            std::fs::read_to_string(out_ok.join("sub/hello.txt")).unwrap(),
+            "hello world!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_platform_ik_filter_and_recommendations_match_rules() {
+        use crate::sources::{
+            asset_label, asset_matches_platform, find_cudart_asset, ik_asset_allowed,
+            is_recommended_asset, GhAsset, GhRelease,
+        };
+
+        // 通用包不再返回硬编码中文「通用」。
+        assert_eq!(asset_label("llama-b1-bin-win-x64.zip"), "");
+        assert_eq!(asset_label("llama-b1-bin-win-avx2-x64.zip"), "AVX2");
+
+        // ik 宽松白名单：通用匹配任意 CUDA 版本与 AVX2/AVX512。
+        assert!(ik_asset_allowed(
+            "ik_llama-main-b1-bin-win-cuda-13.3-x64-x86_64_v3-avx2.zip"
+        ));
+        assert!(ik_asset_allowed(
+            "ik_llama-main-b1-bin-win-cuda-12.8-x64-avx2.zip"
+        ));
+        assert!(ik_asset_allowed(
+            "ik_llama-main-b1-bin-win-cpu-x64-avx2.zip"
+        ));
+        assert!(!ik_asset_allowed(
+            "ik_llama-main-b1-bin-win-cpu-x64-sse42.zip"
+        ));
+
+        // ik CUDA 主包能匹配不带微架构后缀的 cudart。
+        let ik_release = GhRelease {
+            tag_name: "b1".into(),
+            name: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "ik_llama-main-b1-bin-win-cuda-13.3-x64-x86_64_v3-avx2.zip".into(),
+                    size: 100,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "cudart-llama-bin-win-cuda-13.3-x64.zip".into(),
+                    size: 50,
+                    browser_download_url: String::new(),
+                },
+            ],
+        };
+        assert_eq!(
+            find_cudart_asset(&ik_release, &ik_release.assets[0]).map(|a| a.name.as_str()),
+            Some("cudart-llama-bin-win-cuda-13.3-x64.zip")
+        );
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            assert!(!asset_matches_platform("llama-b1-bin-darwin-arm64.zip"));
+            assert!(!asset_matches_platform("llama-b1-bin-darwin-x64.zip"));
+            assert!(!asset_matches_platform("llama-b1-bin-win32-x86.zip"));
+            assert!(!asset_matches_platform("llama-b1-bin-win-x86.zip"));
+            assert!(asset_matches_platform(
+                "ik_llama-main-b1-bin-win-cuda-13.3-x64-x86_64_v3-avx2.zip"
+            ));
+        }
+
+        let cuda_rec = vec!["CUDA".to_string()];
+        assert!(is_recommended_asset(
+            "llama-b1-bin-win-cuda-12.4-x64.zip",
+            &cuda_rec
+        ));
+        assert!(!is_recommended_asset(
+            "llama-b1-bin-win-cpu-x64.zip",
+            &cuda_rec
+        ));
+
+        let vk_rec = vec!["Vulkan".to_string()];
+        assert!(is_recommended_asset(
+            "llama-b1-bin-win-vulkan-x64.zip",
+            &vk_rec
+        ));
+        assert!(!is_recommended_asset(
+            "llama-b1-bin-win-cpu-x64.zip",
+            &vk_rec
+        ));
+    }
+
+    #[test]
+    fn server_status_exe_path_clears_on_settle_idle() {
+        let mut st = ServerStatus {
+            managed: true,
+            pid: Some(1234),
+            exe_path: "F:/llama/llama-server.exe".into(),
+            started_host: "127.0.0.1".into(),
+            started_port: 8080,
+            ..Default::default()
+        };
+        settle_idle(&mut st, true);
+        assert_eq!(st.exe_path, "F:/llama/llama-server.exe");
+        settle_idle(&mut st, false);
+        assert_eq!(st.exe_path, "");
     }
 }

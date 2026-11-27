@@ -65,6 +65,32 @@ const CACHE_TTL: Duration = Duration::from_millis(1000);
 static CACHE: LazyLock<Mutex<Option<(Instant, MetricsSnapshot)>>> =
     LazyLock::new(|| Mutex::new(None));
 
+/// 枚举所有 NVIDIA GPU 名称（供版本下载页推荐后端使用；无 N 卡 / 驱动未装返回空列表）。
+pub(crate) fn nvidia_gpu_names() -> Vec<String> {
+    let guard = match NVML.lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let Some(nvml) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(count) = nvml.device_count() else {
+        return Vec::new();
+    };
+    let mut names = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(device) = nvml.device_by_index(i) {
+            if let Ok(name) = device.name() {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    names.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    names
+}
+
 /// 枚举所有 NVIDIA GPU（按索引 0..device_count）。
 fn collect_gpus() -> Vec<GpuMetrics> {
     let guard = match NVML.lock() {
