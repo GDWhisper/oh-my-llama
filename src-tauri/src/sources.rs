@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
@@ -29,16 +30,25 @@ const MAX_RELEASES: usize = 6;
 const FETCH_PER_PAGE: usize = 15;
 const CACHE_TTL: Duration = Duration::from_secs(600);
 
+pub(crate) const GITHUB_AUTH_NONE: &str = "none";
+pub(crate) const GITHUB_AUTH_GH_CLI: &str = "gh_cli";
+pub(crate) const GITHUB_AUTH_TOKEN: &str = "token";
+
 /// 解压安全边界（防 Zip Bomb）：单文件上限 4 GiB、总解压上限 8 GiB、最多 8192 个条目。
 const MAX_ZIP_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_ZIP_ENTRIES: usize = 8192;
 
-type ReleaseCache = HashMap<&'static str, (Instant, Vec<GhRelease>)>;
+type ReleaseCache = HashMap<String, (Instant, Vec<GhRelease>)>;
 
 /// 同一会话内按来源缓存 release 列表：反复开关弹窗不重复请求 GitHub，
 /// 也避开未登录 60 次/小时的限流。只活在内存里，不做磁盘缓存。
 static RELEASE_CACHE: Mutex<Option<ReleaseCache>> = Mutex::new(None);
+
+/// 授权读取本机 `gh auth token` 后只在当前进程内存中缓存，绝不写入 settings.json。
+static GH_CLI_TOKEN_CACHE: Mutex<Option<String>> = Mutex::new(None);
+/// 每次清除/切换认证时递增，防止并发中的 `gh auth token` 在清除后把旧 token 写回缓存。
+static GH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// 当前安装的取消旗标。同一时间只允许一个安装，并发请求会被明确拒绝。
 static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
@@ -119,8 +129,83 @@ pub(crate) fn sources() -> &'static [SourceDef] {
     SOURCES
 }
 
-fn find_source(id: &str) -> Option<&'static SourceDef> {
-    sources().iter().find(|def| def.info.id == id)
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedSource {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) repo: String,
+    pub(crate) family: String,
+    pub(crate) kind: String,
+    pub(crate) filter_ik: bool,
+    pub(crate) is_builtin: bool,
+}
+
+impl From<&SourceDef> for ResolvedSource {
+    fn from(def: &SourceDef) -> Self {
+        Self {
+            id: def.info.id.to_string(),
+            name: def.info.name.to_string(),
+            repo: def.info.repo.to_string(),
+            family: def.info.family.to_string(),
+            kind: def.info.kind.to_string(),
+            filter_ik: def.filter_ik,
+            is_builtin: true,
+        }
+    }
+}
+
+pub(crate) fn resolve_source(
+    source_id: Option<&str>,
+    repo: Option<&str>,
+) -> Result<ResolvedSource, String> {
+    if let Some(id) = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "custom")
+    {
+        let def = find_source(id).ok_or_else(|| "未知的版本来源。".to_string())?;
+        return Ok(ResolvedSource::from(def));
+    }
+    if let Some(raw_repo) = repo.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = crate::runtimes::normalize_github_repo(raw_repo)?;
+        if let Some(def) = sources()
+            .iter()
+            .find(|def| def.info.repo.eq_ignore_ascii_case(&normalized))
+        {
+            return Ok(ResolvedSource::from(def));
+        }
+        let repo_name = normalized
+            .split('/')
+            .nth(1)
+            .unwrap_or(&normalized)
+            .to_string();
+        return Ok(ResolvedSource {
+            id: format!("custom:{normalized}"),
+            name: repo_name.clone(),
+            repo: normalized,
+            family: repo_name,
+            kind: "fork".to_string(),
+            filter_ik: false,
+            is_builtin: false,
+        });
+    }
+    Err("请选择内置来源或填写 GitHub 仓库。".to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeUpdateCheck {
+    pub runtime_id: String,
+    pub repo: String,
+    pub current_tag: String,
+    pub current_build: String,
+    pub latest_tag: String,
+    pub latest_name: String,
+    pub published_at: String,
+    pub prerelease: bool,
+    pub release_url: String,
+    /// "up_to_date" | "update_available" | "unknown_current" | "no_releases"
+    pub status: String,
+    pub matched_by_build: bool,
+    pub has_compatible_assets: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +252,37 @@ pub struct InstallProgress {
 pub struct InstallRuntimeResult {
     pub runtime: RuntimeView,
     pub warning: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GithubAuthStatus {
+    pub mode: String,
+    pub has_token: bool,
+    pub token_preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GithubRateLimit {
+    pub limit: u64,
+    pub remaining: u64,
+    pub reset: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GithubAuthCheckResult {
+    pub status: GithubAuthStatus,
+    pub rate_limit: Option<GithubRateLimit>,
+    pub warning: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhRateLimitResponse {
+    resources: GhRateLimitResources,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GhRateLimitResources {
+    core: GithubRateLimit,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -390,6 +506,10 @@ fn detect_windows_display_adapters() -> (DetectedVendors, Vec<String>) {
     (vendors, names)
 }
 
+fn find_source(id: &str) -> Option<&'static SourceDef> {
+    sources().iter().find(|def| def.info.id == id)
+}
+
 #[tauri::command]
 pub fn list_runtime_sources() -> Result<RuntimeSourcesView, String> {
     let root = install_root()?;
@@ -403,21 +523,24 @@ pub fn list_runtime_sources() -> Result<RuntimeSourcesView, String> {
 }
 
 #[tauri::command]
-pub async fn list_source_releases(source_id: String) -> Result<Vec<ReleaseView>, String> {
-    let def = find_source(&source_id).ok_or_else(|| "未知的版本来源。".to_string())?;
+pub async fn list_source_releases(
+    source_id: Option<String>,
+    repo: Option<String>,
+) -> Result<Vec<ReleaseView>, String> {
+    let resolved = resolve_source(source_id.as_deref(), repo.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let (recommended_backends, _) = &*HARDWARE_INFO;
-        if let Some(releases) = cache_read(def.info.id) {
-            return Ok::<_, String>(release_views(def, releases, recommended_backends));
+        if let Some(releases) = cache_read(&resolved.repo) {
+            return Ok::<_, String>(release_views(&resolved, releases, recommended_backends));
         }
-        match fetch_releases(def.info.repo) {
+        match fetch_releases(&resolved.repo) {
             Ok(releases) => {
-                cache_write(def.info.id, &releases);
-                Ok(release_views(def, releases, recommended_backends))
+                cache_write(&resolved.repo, &releases);
+                Ok(release_views(&resolved, releases, recommended_backends))
             }
             // 限流/断网时退回过期缓存：列表可能旧几分钟，但比直接拒绝可用。
-            Err(err) => match cache_read_stale(def.info.id) {
-                Some(releases) => Ok(release_views(def, releases, recommended_backends)),
+            Err(err) => match cache_read_stale(&resolved.repo) {
+                Some(releases) => Ok(release_views(&resolved, releases, recommended_backends)),
                 None => Err(err),
             },
         }
@@ -426,28 +549,150 @@ pub async fn list_source_releases(source_id: String) -> Result<Vec<ReleaseView>,
     .map_err(|err| format!("读取发布信息失败：{err}"))?
 }
 
-fn cache_read(source_id: &str) -> Option<Vec<GhRelease>> {
+fn cache_key(repo: &str) -> String {
+    repo.trim().to_ascii_lowercase()
+}
+
+fn cache_read(repo: &str) -> Option<Vec<GhRelease>> {
+    let key = cache_key(repo);
     let guard = RELEASE_CACHE.lock().ok()?;
     let map = guard.as_ref()?;
-    let (at, releases) = map.get(source_id)?;
+    let (at, releases) = map.get(&key)?;
     if at.elapsed() > CACHE_TTL {
         return None;
     }
     Some(releases.clone())
 }
 
-fn cache_read_stale(source_id: &str) -> Option<Vec<GhRelease>> {
+fn cache_read_stale(repo: &str) -> Option<Vec<GhRelease>> {
+    let key = cache_key(repo);
     let guard = RELEASE_CACHE.lock().ok()?;
     let map = guard.as_ref()?;
-    map.get(source_id).map(|(_, releases)| releases.clone())
+    map.get(&key).map(|(_, releases)| releases.clone())
 }
 
-fn cache_write(source_id: &'static str, releases: &[GhRelease]) {
+fn cache_write(repo: &str, releases: &[GhRelease]) {
+    let key = cache_key(repo);
     let Ok(mut guard) = RELEASE_CACHE.lock() else {
         return;
     };
     let map = guard.get_or_insert_with(HashMap::new);
-    map.insert(source_id, (Instant::now(), releases.to_vec()));
+    map.insert(key, (Instant::now(), releases.to_vec()));
+}
+
+fn normalize_tag_token(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['v', 'V', 'b', 'B'])
+        .to_ascii_lowercase()
+}
+
+pub(crate) fn compare_release_status(
+    current_tag: &str,
+    current_build: &str,
+    latest_tag: &str,
+) -> (&'static str, bool) {
+    let clean_tag = current_tag.trim();
+    if !clean_tag.is_empty() {
+        if clean_tag.eq_ignore_ascii_case(latest_tag.trim()) {
+            return ("up_to_date", false);
+        }
+        return ("update_available", false);
+    }
+    let clean_build = current_build.trim();
+    if !clean_build.is_empty() {
+        let norm_build = normalize_tag_token(clean_build);
+        let norm_latest = normalize_tag_token(latest_tag);
+        if !norm_build.is_empty() && norm_build == norm_latest {
+            return ("up_to_date", true);
+        }
+    }
+    ("unknown_current", false)
+}
+
+#[tauri::command]
+pub async fn check_runtime_update(id: String) -> Result<RuntimeUpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_data = crate::resolve_app_data()?;
+        let path = store_path(&app_data);
+        let (repo, current_tag, current_build) = {
+            let _guard = RUNTIME_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let store = load_store_checked(&path)?;
+            let entry = store
+                .runtimes
+                .iter()
+                .find(|rt| rt.id == id)
+                .ok_or_else(|| "未找到该版本。".to_string())?;
+            let source = entry
+                .source
+                .as_ref()
+                .filter(|src| src.kind == "github" && !src.repo.trim().is_empty())
+                .ok_or_else(|| "该版本尚未配置 GitHub 更新源，请先在编辑中设置。".to_string())?;
+            let repo = crate::runtimes::normalize_github_repo(&source.repo)?;
+            (
+                repo,
+                source.tag.trim().to_string(),
+                entry.build.trim().to_string(),
+            )
+        };
+
+        let resolved = resolve_source(None, Some(&repo))?;
+        let releases = fetch_releases(&resolved.repo)?;
+        cache_write(&resolved.repo, &releases);
+
+        let latest = if resolved.is_builtin {
+            releases
+                .iter()
+                .find(|r| !r.draft && !filtered_release_assets(&resolved, r).is_empty())
+                .cloned()
+        } else {
+            releases.iter().find(|r| !r.draft).cloned()
+        };
+
+        let Some(latest) = latest else {
+            return Ok(RuntimeUpdateCheck {
+                runtime_id: id,
+                repo: resolved.repo,
+                current_tag,
+                current_build,
+                latest_tag: String::new(),
+                latest_name: String::new(),
+                published_at: String::new(),
+                prerelease: false,
+                release_url: String::new(),
+                status: "no_releases".to_string(),
+                matched_by_build: false,
+                has_compatible_assets: false,
+            });
+        };
+
+        let (status, matched_by_build) =
+            compare_release_status(&current_tag, &current_build, &latest.tag_name);
+        let has_compatible_assets = !filtered_release_assets(&resolved, &latest).is_empty();
+        let release_url = format!(
+            "https://github.com/{}/releases/tag/{}",
+            resolved.repo,
+            percent_encode_segment(&latest.tag_name)
+        );
+
+        Ok(RuntimeUpdateCheck {
+            runtime_id: id,
+            repo: resolved.repo,
+            current_tag,
+            current_build,
+            latest_tag: latest.tag_name,
+            latest_name: latest.name.unwrap_or_default(),
+            published_at: latest.published_at.unwrap_or_default(),
+            prerelease: latest.prerelease,
+            release_url,
+            status: status.to_string(),
+            matched_by_build,
+            has_compatible_assets,
+        })
+    })
+    .await
+    .map_err(|err| format!("检查更新失败：{err}"))?
 }
 
 #[tauri::command]
@@ -462,12 +707,13 @@ pub fn cancel_runtime_install() {
 #[tauri::command]
 pub async fn install_runtime(
     app: tauri::AppHandle,
-    source_id: String,
+    source_id: Option<String>,
+    repo: Option<String>,
     tag: String,
     asset_name: String,
     parent_dir: String,
 ) -> Result<InstallRuntimeResult, String> {
-    let def = find_source(&source_id).ok_or_else(|| "未知的版本来源。".to_string())?;
+    let resolved = resolve_source(source_id.as_deref(), repo.as_deref())?;
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut guard = INSTALL_CANCEL
@@ -480,7 +726,7 @@ pub async fn install_runtime(
     }
     let _slot_guard = InstallSlotGuard;
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        install_blocking(app, def, &tag, &asset_name, &parent_dir, &cancel)
+        install_blocking(app, &resolved, &tag, &asset_name, &parent_dir, &cancel)
     })
     .await;
     joined.map_err(|err| format!("安装失败：{err}"))?
@@ -545,17 +791,432 @@ fn download_client() -> Result<reqwest::Client, String> {
         .map_err(|err| format!("初始化下载客户端失败：{err}"))
 }
 
-fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let client = api_client()?;
-    let response = client
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GithubAuthMode {
+    None,
+    GhCli,
+    Token,
+}
+
+impl GithubAuthMode {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            GITHUB_AUTH_GH_CLI => Self::GhCli,
+            GITHUB_AUTH_TOKEN => Self::Token,
+            _ => Self::None,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => GITHUB_AUTH_NONE,
+            Self::GhCli => GITHUB_AUTH_GH_CLI,
+            Self::Token => GITHUB_AUTH_TOKEN,
+        }
+    }
+}
+
+pub(crate) fn mask_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••{suffix}")
+}
+
+pub(crate) fn validate_manual_token(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入有效的 GitHub Token。".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("GitHub Token 格式无效（不能包含空白或控制字符）。".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn status_from_settings(settings: &crate::AppSettings) -> GithubAuthStatus {
+    let mode = GithubAuthMode::parse(&settings.github_auth_mode);
+    let clean_token = settings.github_token.trim();
+    let has_manual_token = !clean_token.is_empty();
+    let effective_mode = match mode {
+        GithubAuthMode::Token if !has_manual_token => GithubAuthMode::None,
+        other => other,
+    };
+    let expose_token = effective_mode == GithubAuthMode::Token;
+    GithubAuthStatus {
+        mode: effective_mode.as_str().to_string(),
+        has_token: expose_token,
+        token_preview: if expose_token {
+            mask_token(clean_token)
+        } else {
+            String::new()
+        },
+    }
+}
+
+fn clear_gh_token_cache() {
+    GH_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = GH_CLI_TOKEN_CACHE.lock() {
+        *guard = None;
+    }
+}
+
+fn cache_gh_token(token: &str, expected_epoch: Option<u64>) {
+    if let Ok(mut guard) = GH_CLI_TOKEN_CACHE.lock() {
+        if let Some(epoch) = expected_epoch {
+            if GH_CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+        }
+        *guard = Some(token.to_string());
+    }
+}
+
+/// 仅在用户显式授权 `gh_cli` 模式或点击「授权读取」时调用，绝不静默探测凭据。
+fn read_gh_cli_token_raw() -> Result<String, String> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token", "--hostname", "github.com"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW：桌面端调用 gh 不应闪黑框。
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "未检测到 gh CLI，请先安装 GitHub CLI（gh），或改用手动输入 GitHub Token。".to_string()
+        } else {
+            format!("调用 gh CLI 失败：{err}")
+        }
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            return Err(
+                "本机 gh 尚未登录 github.com，请先在终端运行 gh auth login，或改用手动输入 Token。"
+                    .to_string(),
+            );
+        }
+        return Err(format!(
+            "读取本机 gh auth 失败，请先确认已登录 github.com（gh auth login）：{stderr}"
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "本机 gh 未返回有效 Token，请先运行 gh auth login，或改用手动输入 Token。".to_string(),
+        );
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("本机 gh 返回的 Token 格式无效。".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn get_cached_or_read_gh_token(force_refresh: bool) -> Result<String, String> {
+    if !force_refresh {
+        if let Ok(guard) = GH_CLI_TOKEN_CACHE.lock() {
+            if let Some(cached) = guard.as_ref().filter(|t| !t.is_empty()) {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let epoch = GH_CACHE_EPOCH.load(Ordering::SeqCst);
+    let token = read_gh_cli_token_raw()?;
+    cache_gh_token(&token, Some(epoch));
+    Ok(token)
+}
+
+pub(crate) fn resolve_auth_from_settings(
+    settings: &crate::AppSettings,
+) -> Result<(GithubAuthMode, Option<String>), String> {
+    match GithubAuthMode::parse(&settings.github_auth_mode) {
+        GithubAuthMode::None => Ok((GithubAuthMode::None, None)),
+        GithubAuthMode::GhCli => {
+            let token = get_cached_or_read_gh_token(false)?;
+            Ok((GithubAuthMode::GhCli, Some(token)))
+        }
+        GithubAuthMode::Token => {
+            let clean = settings.github_token.trim();
+            if clean.is_empty() {
+                Ok((GithubAuthMode::None, None))
+            } else {
+                Ok((GithubAuthMode::Token, Some(clean.to_string())))
+            }
+        }
+    }
+}
+
+fn resolve_current_github_auth() -> Result<(GithubAuthMode, Option<String>), String> {
+    let Ok(app_data) = crate::resolve_app_data() else {
+        return Ok((GithubAuthMode::None, None));
+    };
+    let settings = crate::load_settings(&app_data);
+    resolve_auth_from_settings(&settings)
+}
+
+fn send_github_get(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    token: Option<&str>,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut req = client
         .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .map_err(|err| format!("连接 GitHub 失败：{err}"))?;
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    req.send().map_err(|err| format!("连接 GitHub 失败：{err}"))
+}
+
+fn unauthorized_error(mode: GithubAuthMode) -> String {
+    match mode {
+        GithubAuthMode::GhCli => {
+            "GitHub 认证失败（401），本机 gh 登录凭证可能已失效，请重新运行 gh auth login 后重试。"
+                .to_string()
+        }
+        GithubAuthMode::Token => {
+            "GitHub Token 无效或已过期（401），请在设置中更新或清除 Token。".to_string()
+        }
+        GithubAuthMode::None => "GitHub 返回 HTTP 401。".to_string(),
+    }
+}
+
+/// 用当前认证配置发起 GET 请求；若为 `gh_cli` 模式且返回 401，自动清缓存并重读一次
+/// `gh auth token` 重试，避免 gh 刷新/切换账号后继续使用过期内存缓存。
+fn github_get_authed(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    mode: GithubAuthMode,
+    token: Option<&str>,
+) -> Result<reqwest::blocking::Response, String> {
+    let mut response = send_github_get(client, url, token)?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        if mode == GithubAuthMode::GhCli {
+            clear_gh_token_cache();
+            if let Ok(refreshed) = get_cached_or_read_gh_token(true) {
+                if token != Some(refreshed.as_str()) {
+                    response = send_github_get(client, url, Some(&refreshed))?;
+                }
+            }
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if mode == GithubAuthMode::GhCli {
+                clear_gh_token_cache();
+            }
+            return Err(unauthorized_error(mode));
+        }
+    }
+    Ok(response)
+}
+
+fn rate_limit_remaining_zero(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim() == "0")
+        .unwrap_or(false)
+}
+
+pub(crate) fn format_rate_limit_error(
+    mode: GithubAuthMode,
+    status: reqwest::StatusCode,
+    remaining_zero: bool,
+) -> String {
+    match mode {
+        GithubAuthMode::None => {
+            "GitHub API 请求受限（匿名访问每小时限 60 次），请稍后再试，或授权读取 gh auth / 配置 GitHub Token。"
+                .to_string()
+        }
+        GithubAuthMode::GhCli | GithubAuthMode::Token => {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || remaining_zero {
+                "GitHub API 请求受限（当前认证账号已触发限流），请稍后再试。".to_string()
+            } else {
+                format!("GitHub API 拒绝访问（HTTP {status}，可能是 Token 权限不足或触发限流），请稍后再试。")
+            }
+        }
+    }
+}
+
+enum RateLimitError {
+    Unauthorized,
+    Other(String),
+}
+
+fn parse_rate_limit_response(
+    response: reqwest::blocking::Response,
+    mode: GithubAuthMode,
+) -> Result<GithubRateLimit, String> {
     let status = response.status();
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
-        return Err("GitHub API 请求受限（可能触发限流），请稍后再试。".to_string());
+        let remaining_zero = rate_limit_remaining_zero(response.headers());
+        return Err(format_rate_limit_error(mode, status, remaining_zero));
+    }
+    if !status.is_success() {
+        return Err(format!("GitHub 返回 HTTP {status}。"));
+    }
+    let text = response
+        .text()
+        .map_err(|err| format!("读取 GitHub 响应失败：{err}"))?;
+    let parsed: GhRateLimitResponse =
+        serde_json::from_str(&text).map_err(|err| format!("解析 GitHub 配额信息失败：{err}"))?;
+    Ok(parsed.resources.core)
+}
+
+fn fetch_rate_limit_with_token(
+    token: Option<&str>,
+    mode: GithubAuthMode,
+) -> Result<GithubRateLimit, RateLimitError> {
+    let client = api_client().map_err(RateLimitError::Other)?;
+    let url = format!("{GITHUB_API}/rate_limit");
+    let response = send_github_get(&client, &url, token).map_err(RateLimitError::Other)?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(RateLimitError::Unauthorized);
+    }
+    parse_rate_limit_response(response, mode).map_err(RateLimitError::Other)
+}
+
+#[tauri::command]
+pub fn get_github_auth_status() -> Result<GithubAuthStatus, String> {
+    let app_data = crate::resolve_app_data()?;
+    let settings = crate::load_settings(&app_data);
+    Ok(status_from_settings(&settings))
+}
+
+#[tauri::command]
+pub async fn authorize_gh_cli() -> Result<GithubAuthCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let token = read_gh_cli_token_raw()?;
+        let (rate_limit, warning) =
+            match fetch_rate_limit_with_token(Some(&token), GithubAuthMode::GhCli) {
+                Ok(rl) => (Some(rl), String::new()),
+                Err(RateLimitError::Unauthorized) => {
+                    clear_gh_token_cache();
+                    return Err(
+                        "本机 gh 返回的凭证已被 GitHub 拒绝（401），请重新运行 gh auth login。"
+                            .to_string(),
+                    );
+                }
+                Err(RateLimitError::Other(msg)) => (
+                    None,
+                    format!("已授权读取本机 gh auth，但暂时无法校验配额：{msg}"),
+                ),
+            };
+        clear_gh_token_cache();
+        cache_gh_token(&token, None);
+        let app_data = crate::resolve_app_data()?;
+        let mut settings = crate::load_settings(&app_data);
+        settings.github_auth_mode = GITHUB_AUTH_GH_CLI.to_string();
+        settings.github_token.clear();
+        crate::save_settings_json(&app_data, &settings)?;
+        Ok(GithubAuthCheckResult {
+            status: status_from_settings(&settings),
+            rate_limit,
+            warning,
+        })
+    })
+    .await
+    .map_err(|err| format!("授权读取 gh auth 失败：{err}"))?
+}
+
+#[tauri::command]
+pub async fn save_github_token(token: String) -> Result<GithubAuthCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean = validate_manual_token(&token)?;
+        let (rate_limit, warning) =
+            match fetch_rate_limit_with_token(Some(&clean), GithubAuthMode::Token) {
+                Ok(rl) => (Some(rl), String::new()),
+                Err(RateLimitError::Unauthorized) => {
+                    return Err("GitHub Token 无效或已过期（401），未保存。".to_string());
+                }
+                Err(RateLimitError::Other(msg)) => {
+                    (None, format!("Token 已保存，但暂时无法校验配额：{msg}"))
+                }
+            };
+        clear_gh_token_cache();
+        let app_data = crate::resolve_app_data()?;
+        let mut settings = crate::load_settings(&app_data);
+        settings.github_auth_mode = GITHUB_AUTH_TOKEN.to_string();
+        settings.github_token = clean;
+        crate::save_settings_json(&app_data, &settings)?;
+        Ok(GithubAuthCheckResult {
+            status: status_from_settings(&settings),
+            rate_limit,
+            warning,
+        })
+    })
+    .await
+    .map_err(|err| format!("保存 GitHub Token 失败：{err}"))?
+}
+
+#[tauri::command]
+pub fn clear_github_auth() -> Result<GithubAuthStatus, String> {
+    clear_gh_token_cache();
+    if let Ok(mut guard) = RELEASE_CACHE.lock() {
+        *guard = None;
+    }
+    let app_data = crate::resolve_app_data()?;
+    let mut settings = crate::load_settings(&app_data);
+    settings.github_auth_mode = GITHUB_AUTH_NONE.to_string();
+    settings.github_token.clear();
+    crate::save_settings_json(&app_data, &settings)?;
+    Ok(status_from_settings(&settings))
+}
+
+#[tauri::command]
+pub async fn check_github_auth() -> Result<GithubAuthCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let app_data = crate::resolve_app_data()?;
+        let settings = crate::load_settings(&app_data);
+        let status = status_from_settings(&settings);
+        let (mode, token) = resolve_auth_from_settings(&settings)?;
+        let client = api_client()?;
+        let url = format!("{GITHUB_API}/rate_limit");
+        let response = github_get_authed(&client, &url, mode, token.as_deref())?;
+        let rate_limit = parse_rate_limit_response(response, mode)?;
+        Ok(GithubAuthCheckResult {
+            status,
+            rate_limit: Some(rate_limit),
+            warning: String::new(),
+        })
+    })
+    .await
+    .map_err(|err| format!("检查 GitHub 配额失败：{err}"))?
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let client = api_client()?;
+    let (mode, token) = resolve_current_github_auth()?;
+    let response = github_get_authed(&client, url, mode, token.as_deref())?;
+    let status = response.status();
+
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        let remaining_zero = rate_limit_remaining_zero(response.headers());
+        return Err(format_rate_limit_error(mode, status, remaining_zero));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(
+            "未找到对应的 GitHub 仓库或发布信息（404），请检查仓库名称是否正确。".to_string(),
+        );
     }
     if !status.is_success() {
         return Err(format!("GitHub 返回 HTTP {status}。"));
@@ -571,20 +1232,56 @@ fn fetch_releases(repo: &str) -> Result<Vec<GhRelease>, String> {
     get_json(&url)
 }
 
+fn percent_encode_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
 fn fetch_release(repo: &str, tag: &str) -> Result<GhRelease, String> {
-    if tag.is_empty()
-        || !tag
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/'))
     {
         return Err("版本标签包含非法字符。".to_string());
     }
-    let url = format!("{GITHUB_API}/repos/{repo}/releases/tags/{tag}");
+    let url = format!(
+        "{GITHUB_API}/repos/{repo}/releases/tags/{}",
+        percent_encode_segment(trimmed)
+    );
     get_json(&url)
 }
 
-fn release_views(
-    def: &SourceDef,
+pub(crate) fn filtered_release_assets<'a>(
+    resolved: &ResolvedSource,
+    release: &'a GhRelease,
+) -> Vec<&'a GhAsset> {
+    let strict: Vec<&GhAsset> = release
+        .assets
+        .iter()
+        .filter(|asset| asset_allowed(resolved, &asset.name) && asset_matches_platform(&asset.name))
+        .collect();
+    if !strict.is_empty() || resolved.is_builtin {
+        return strict;
+    }
+    release
+        .assets
+        .iter()
+        .filter(|asset| asset_matches_custom_zip(&asset.name))
+        .collect()
+}
+
+pub(crate) fn release_views(
+    resolved: &ResolvedSource,
     releases: Vec<GhRelease>,
     recommended_backends: &[String],
 ) -> Vec<ReleaseView> {
@@ -593,10 +1290,9 @@ fn release_views(
         if release.draft {
             continue;
         }
-        let mut assets: Vec<AssetView> = release
-            .assets
-            .iter()
-            .filter(|asset| asset_allowed(def, &asset.name) && asset_matches_platform(&asset.name))
+        let matched = filtered_release_assets(resolved, &release);
+        let mut assets: Vec<AssetView> = matched
+            .into_iter()
             .map(|asset| {
                 let extra_size = find_cudart_asset(&release, asset)
                     .map(|extra| extra.size)
@@ -612,7 +1308,7 @@ fn release_views(
                 }
             })
             .collect();
-        if assets.is_empty() {
+        if assets.is_empty() && resolved.is_builtin {
             continue;
         }
         assets.sort_by(|a, b| {
@@ -649,8 +1345,44 @@ pub(crate) fn ik_asset_allowed(name: &str) -> bool {
     lower.contains("-vulkan-") || lower.contains("-rocm-") || lower.contains("-sycl-")
 }
 
-fn asset_allowed(def: &SourceDef, name: &str) -> bool {
-    !def.filter_ik || ik_asset_allowed(name)
+fn asset_allowed(resolved: &ResolvedSource, name: &str) -> bool {
+    !resolved.filter_ik || ik_asset_allowed(name)
+}
+
+/// 自定义仓库资产名可能省略平台前缀，兜底放行非其它 OS 与非异构架构的 zip 主包。
+pub(crate) fn asset_matches_custom_zip(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".zip") {
+        return false;
+    }
+    if lower.contains("cudart") || lower.contains("qualification-") || has_32bit_arch_token(&lower)
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = lower.split(['-', '_', '.']).collect();
+    let has_tok = |target: &str| tokens.contains(&target);
+    let is_win = has_tok("win") || has_tok("windows") || has_tok("win64");
+    let is_linux = has_tok("ubuntu") || has_tok("linux");
+    let is_macos = has_tok("macos") || has_tok("darwin") || has_tok("osx");
+    if cfg!(target_os = "windows") && (is_linux || is_macos) {
+        return false;
+    }
+    if cfg!(target_os = "linux") && (is_win || is_macos) {
+        return false;
+    }
+    if cfg!(target_os = "macos") && (is_win || is_linux) {
+        return false;
+    }
+    let asset_arm = has_tok("arm64") || has_tok("aarch64");
+    let asset_x64 = has_tok("x64") || has_tok("x86_64") || has_tok("amd64");
+    if cfg!(target_arch = "aarch64") {
+        if asset_x64 {
+            return false;
+        }
+    } else if asset_arm {
+        return false;
+    }
+    true
 }
 
 fn has_32bit_arch_token(lower: &str) -> bool {
@@ -878,7 +1610,11 @@ fn unique_dir(parent: &Path, base: &str) -> PathBuf {
 
 fn verify_github_url(repo: &str, url: &str) -> Result<(), String> {
     let expected = format!("https://github.com/{repo}/releases/download/");
-    if url.starts_with(&expected) {
+    let matches_prefix = url
+        .get(..expected.len())
+        .map(|prefix| prefix.eq_ignore_ascii_case(&expected))
+        .unwrap_or(false);
+    if matches_prefix {
         Ok(())
     } else {
         Err("下载地址不属于该来源的 GitHub Release。".to_string())
@@ -1104,7 +1840,7 @@ impl ProgressSink {
 
 fn install_blocking(
     app: tauri::AppHandle,
-    def: &'static SourceDef,
+    resolved: &ResolvedSource,
     tag: &str,
     asset_name: &str,
     parent_dir: &str,
@@ -1119,22 +1855,22 @@ fn install_blocking(
         return Err("安装位置不是目录。".to_string());
     }
 
-    install_with_cancel(&app, def, tag, asset_name, &parent, cancel)
+    install_with_cancel(&app, resolved, tag, asset_name, &parent, cancel)
 }
 
 fn install_with_cancel(
     app: &tauri::AppHandle,
-    def: &'static SourceDef,
+    resolved: &ResolvedSource,
     tag: &str,
     asset_name: &str,
     parent: &Path,
     cancel: &AtomicBool,
 ) -> Result<InstallRuntimeResult, String> {
-    let release = match cache_read(def.info.id)
+    let release = match cache_read(&resolved.repo)
         .and_then(|releases| releases.into_iter().find(|release| release.tag_name == tag))
     {
         Some(release) => release,
-        None => fetch_release(def.info.repo, tag)?,
+        None => fetch_release(&resolved.repo, tag)?,
     };
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
@@ -1145,13 +1881,18 @@ fn install_with_cancel(
         .find(|asset| asset.name == asset_name)
         .cloned()
         .ok_or_else(|| "该版本不包含所选安装包。".to_string())?;
-    if !asset_allowed(def, &main.name) || !asset_matches_platform(&main.name) {
+    let allowed = if resolved.is_builtin {
+        asset_allowed(resolved, &main.name) && asset_matches_platform(&main.name)
+    } else {
+        asset_matches_platform(&main.name) || asset_matches_custom_zip(&main.name)
+    };
+    if !allowed {
         return Err("所选安装包不适用于当前平台。".to_string());
     }
-    verify_github_url(def.info.repo, &main.browser_download_url)?;
+    verify_github_url(&resolved.repo, &main.browser_download_url)?;
     let cudart = find_cudart_asset(&release, &main).cloned();
     if let Some(ref extra) = cudart {
-        verify_github_url(def.info.repo, &extra.browser_download_url)?;
+        verify_github_url(&resolved.repo, &extra.browser_download_url)?;
     }
 
     let temp = parent.join(format!(
@@ -1161,7 +1902,7 @@ fn install_with_cancel(
     fs::create_dir_all(&temp).map_err(|err| format!("创建临时目录失败：{err}"))?;
     let outcome = install_into(
         app,
-        def,
+        resolved,
         &release,
         &main,
         cudart.as_ref(),
@@ -1182,7 +1923,7 @@ struct InstallDirs<'a> {
 
 fn install_into(
     app: &tauri::AppHandle,
-    def: &'static SourceDef,
+    resolved: &ResolvedSource,
     release: &GhRelease,
     main: &GhAsset,
     cudart: Option<&GhAsset>,
@@ -1198,7 +1939,7 @@ fn install_into(
     let client = download_client()?;
 
     let main_zip = dirs.temp.join("main.zip");
-    let mut sink = ProgressSink::new(app.clone(), def.info.id, &main.name, 1, steps);
+    let mut sink = ProgressSink::new(app.clone(), &resolved.id, &main.name, 1, steps);
     sink.emit(0, main.size);
     download_to(
         &client,
@@ -1237,7 +1978,7 @@ fn install_into(
             return Err("已取消安装。".to_string());
         }
         let cudart_zip = dirs.temp.join("cudart.zip");
-        let mut sink = ProgressSink::new(app.clone(), def.info.id, &extra.name, 2, steps);
+        let mut sink = ProgressSink::new(app.clone(), &resolved.id, &extra.name, 2, steps);
         sink.emit(0, extra.size);
         download_to(
             &client,
@@ -1311,7 +2052,7 @@ fn install_into(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut store = load_store_checked(&store_file)?;
-        let mut name = format!("{} {}", def.info.name, release.tag_name);
+        let mut name = format!("{} {}", resolved.name, release.tag_name);
         let label = asset_label(&main.name);
         if !label.is_empty() {
             name.push_str(" · ");
@@ -1321,8 +2062,8 @@ fn install_into(
         let entry = RuntimeEntry {
             id,
             name,
-            family: def.info.family.to_string(),
-            kind: def.info.kind.to_string(),
+            family: resolved.family.clone(),
+            kind: resolved.kind.clone(),
             root: display_path(&final_dir),
             exe: relative_to_root(&final_dir, &exe_path),
             managed: true,
@@ -1332,7 +2073,7 @@ fn install_into(
             backend,
             source: Some(RuntimeSource {
                 kind: "github".to_string(),
-                repo: def.info.repo.to_string(),
+                repo: resolved.repo.clone(),
                 tag: release.tag_name.clone(),
                 url: main.browser_download_url.clone(),
             }),
@@ -1341,7 +2082,7 @@ fn install_into(
         store.runtimes.push(entry.clone());
         save_store(&store_file, &store)?;
         drop(_guard);
-        let sink = ProgressSink::new(app.clone(), def.info.id, &main.name, steps, steps);
+        let sink = ProgressSink::new(app.clone(), &resolved.id, &main.name, steps, steps);
         sink.phase("done");
         Ok(InstallRuntimeResult {
             runtime: RuntimeView {

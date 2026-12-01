@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { RuntimeDetect, RuntimeProbe, RuntimeView } from '../types';
+import type { RuntimeDetect, RuntimeProbe, RuntimeUpdateCheck, RuntimeView } from '../types';
+
+export interface RuntimeSourceInput {
+  repo: string;
+  tag: string;
+}
+
+export interface ProbeSnapshotInput {
+  ok: boolean;
+  build: string;
+  commit: string;
+  versionLine: string;
+}
 
 export interface AddRuntimeInput {
   name: string;
@@ -12,6 +24,7 @@ export interface AddRuntimeInput {
   versionLine: string;
   commit: string;
   backend: string;
+  source?: RuntimeSourceInput | null;
 }
 
 export interface UpdateRuntimeInput {
@@ -22,6 +35,8 @@ export interface UpdateRuntimeInput {
   root: string;
   exe: string;
   backend: string;
+  source?: RuntimeSourceInput | null;
+  probe?: ProbeSnapshotInput | null;
 }
 
 // 运行时登记表（官方构建与各类 fork）的前端入口。
@@ -125,6 +140,11 @@ export function useRuntimes() {
     [refresh],
   );
 
+  const checkUpdate = useCallback(
+    (id: string) => invoke<RuntimeUpdateCheck>('check_runtime_update', { id }),
+    [],
+  );
+
   return {
     runtimes,
     loading,
@@ -137,6 +157,7 @@ export function useRuntimes() {
     getDiskUsage,
     remove,
     probe,
+    checkUpdate,
     setKind,
     migrateConfigs,
   };

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n, type MessageKey } from '../i18n';
 import type { useRuntimes } from '../hooks/useRuntimes';
 import { formatBytes, meaningfulFolderName, parentDirOf, pathKey } from '../lib/runtimeUtils';
@@ -8,9 +9,9 @@ import { Button } from './Button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { KindBadge } from './KindBadge';
 import { RuntimeDialog } from './RuntimeDialog';
-import { SourceDialog } from './SourceDialog';
+import { SourceDialog, type SourceDialogTarget } from './SourceDialog';
 import type { ToastTone } from './Toast';
-import type { RuntimeView, ServerConfig, ServerStatus } from '../types';
+import type { RuntimeUpdateCheck, RuntimeView, ServerConfig, ServerStatus } from '../types';
 
 type Filter = 'all' | 'official' | 'fork' | 'custom';
 type RuntimesHook = ReturnType<typeof useRuntimes>;
@@ -68,13 +69,16 @@ export function VersionsView({
     getDiskUsage,
     remove,
     probe,
+    checkUpdate,
     setKind,
     migrateConfigs,
   } = runtimesState;
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingRuntime, setEditingRuntime] = useState<RuntimeView | null>(null);
+  const [editingFocusSource, setEditingFocusSource] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [sourceTarget, setSourceTarget] = useState<SourceDialogTarget | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
 
@@ -90,6 +94,8 @@ export function VersionsView({
   const [migrating, setMigrating] = useState(false);
 
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [checkingIds, setCheckingIds] = useState<Record<string, boolean>>({});
+  const [updateChecks, setUpdateChecks] = useState<Record<string, RuntimeUpdateCheck>>({});
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
 
@@ -207,6 +213,12 @@ export function VersionsView({
     setProbingId(runtime.id);
     try {
       const result = await probe(runtime.id);
+      setUpdateChecks((prev) => {
+        if (!prev[runtime.id]) return prev;
+        const next = { ...prev };
+        delete next[runtime.id];
+        return next;
+      });
       if (!result.ok) showToast(t('versions.probeFailed', { error: result.error }), 'error');
       else if (result.build) showToast(t('versions.probeOk', { build: result.build }), 'success');
       else showToast(t('versions.probeNoVersion'), 'info');
@@ -235,6 +247,12 @@ export function VersionsView({
     setRemoving(true);
     try {
       await remove(target.id, shouldDelete);
+      setUpdateChecks((prev) => {
+        if (!prev[target.id]) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
       showToast(
         target.managed ? t('versions.uninstalled', { name: target.name }) : t('versions.removed'),
         'success',
@@ -290,12 +308,48 @@ export function VersionsView({
 
   const openAddDialog = () => {
     setEditingRuntime(null);
+    setEditingFocusSource(false);
     setDialogOpen(true);
   };
 
-  const openEditDialog = (runtime: RuntimeView) => {
+  const openEditDialog = (runtime: RuntimeView, focusSource = false) => {
     setEditingRuntime(runtime);
+    setEditingFocusSource(focusSource);
     setDialogOpen(true);
+  };
+
+  const openSourceDialog = (target: SourceDialogTarget | null = null) => {
+    setSourceTarget(target);
+    setSourceOpen(true);
+  };
+
+  const handleCheckUpdate = async (runtime: RuntimeView) => {
+    if (runtime.source?.kind !== 'github' || !runtime.source.repo.trim()) {
+      openEditDialog(runtime, true);
+      return;
+    }
+    setCheckingIds((prev) => ({ ...prev, [runtime.id]: true }));
+    try {
+      const res = await checkUpdate(runtime.id);
+      setUpdateChecks((prev) => ({ ...prev, [runtime.id]: res }));
+      if (res.status === 'up_to_date') {
+        showToast(t('versions.upToDate', { tag: res.latest_tag }), 'success');
+      } else if (res.status === 'update_available') {
+        showToast(t('versions.updateAvailable', { tag: res.latest_tag }), 'info');
+      } else if (res.status === 'unknown_current') {
+        showToast(t('versions.updateUnknownCurrent', { tag: res.latest_tag }), 'info');
+      } else {
+        showToast(t('versions.updateNoReleases'), 'info');
+      }
+    } catch (err) {
+      showToast(String(err), 'error');
+    } finally {
+      setCheckingIds((prev) => {
+        const next = { ...prev };
+        delete next[runtime.id];
+        return next;
+      });
+    }
   };
 
   // 登记 live 配置正在用的启动程序；跳过 bin/Release 等泛化父目录，缺目录前缀时引导手动选目录。
@@ -349,7 +403,7 @@ export function VersionsView({
           <Button variant="secondary" type="button" onClick={() => void refresh()}>
             {t('versions.refresh')}
           </Button>
-          <Button type="button" onClick={() => setSourceOpen(true)}>
+          <Button type="button" onClick={() => openSourceDialog(null)}>
             {t('versions.download')}
           </Button>
           <Button variant="secondary" type="button" onClick={openAddDialog}>
@@ -446,7 +500,7 @@ export function VersionsView({
             <p>{t('versions.empty')}</p>
             <p className="versions-empty-hint">{t('versions.emptyHint')}</p>
             <div className="versions-empty-actions">
-              <Button type="button" onClick={() => setSourceOpen(true)}>
+              <Button type="button" onClick={() => openSourceDialog(null)}>
                 {t('versions.download')}
               </Button>
               <Button variant="secondary" type="button" onClick={openAddDialog}>
@@ -467,6 +521,8 @@ export function VersionsView({
           const active = currentKey !== '' && rtKey === currentKey;
           const isRunningThis = runningKey !== '' && rtKey === runningKey;
           const busyProbe = probingId === runtime.id;
+          const busyCheck = Boolean(checkingIds[runtime.id]);
+          const updateInfo = updateChecks[runtime.id];
           const busyApply = applyingId === runtime.id;
           const applyDisabled =
             runtime.missing ||
@@ -479,6 +535,11 @@ export function VersionsView({
             : runtime.used_by.length > 0
               ? t('versions.removeUsed')
               : undefined;
+          const metaLine = [runtime.family, runtime.build, runtime.backend]
+            .filter(Boolean)
+            .join(' · ');
+          const hasGithubSource =
+            runtime.source?.kind === 'github' && runtime.source.repo.trim() !== '';
 
           return (
             <article
@@ -497,13 +558,71 @@ export function VersionsView({
                     <span className="runtime-managed">{t('versions.managed')}</span>
                   )}
                 </div>
-                <div className="runtime-meta">
-                  {[runtime.family, runtime.build, runtime.backend].filter(Boolean).join(' · ') ||
-                    t('versions.buildUnknown')}
+                <div className="runtime-meta runtime-used-row">
+                  <span>{metaLine || t('versions.buildUnknown')}</span>
+                  {!runtime.build.trim() && !runtime.missing && (
+                    <button
+                      type="button"
+                      className="source-link"
+                      disabled={busyProbe}
+                      onClick={() => void handleProbe(runtime)}
+                    >
+                      {busyProbe ? t('versions.probing') : t('versions.probeInline')}
+                    </button>
+                  )}
                 </div>
                 <div className="runtime-path" title={runtime.exe_path}>
                   {runtime.exe_path || t('versions.noExe')}
                 </div>
+                {hasGithubSource && (
+                  <div className="runtime-note runtime-used-row">
+                    <span>
+                      {t('versions.sourceMeta', { repo: runtime.source?.repo ?? '' })}
+                      {runtime.source?.tag ? ` · ${runtime.source.tag}` : ''}
+                    </span>
+                    {updateInfo?.status === 'up_to_date' && (
+                      <span className="runtime-update-ok">
+                        {t('versions.upToDateShort', { tag: updateInfo.latest_tag })}
+                      </span>
+                    )}
+                    {(updateInfo?.status === 'update_available' ||
+                      updateInfo?.status === 'unknown_current') && (
+                      <>
+                        <span className="runtime-update-new">
+                          {updateInfo.status === 'update_available'
+                            ? t('versions.updateAvailable', { tag: updateInfo.latest_tag })
+                            : t('versions.updateUnknownCurrent', { tag: updateInfo.latest_tag })}
+                        </span>
+                        {updateInfo.has_compatible_assets && (
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() =>
+                              openSourceDialog({
+                                repo: updateInfo.repo,
+                                tag: updateInfo.latest_tag,
+                              })
+                            }
+                          >
+                            {t('versions.downloadNew')}
+                          </button>
+                        )}
+                        {updateInfo.release_url && (
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() => void openUrl(updateInfo.release_url).catch(() => {})}
+                          >
+                            {t('versions.viewRelease')}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {updateInfo?.status === 'no_releases' && (
+                      <span>{t('versions.updateNoReleases')}</span>
+                    )}
+                  </div>
+                )}
                 {runtime.missing && <div className="runtime-warn">{t('versions.missing')}</div>}
                 {runtime.used_by.length > 0 && (
                   <div className="runtime-note runtime-used-row">
@@ -538,10 +657,10 @@ export function VersionsView({
                 <Button
                   variant="secondary"
                   type="button"
-                  disabled={busyProbe}
-                  onClick={() => void handleProbe(runtime)}
+                  disabled={busyCheck}
+                  onClick={() => void handleCheckUpdate(runtime)}
                 >
-                  {busyProbe ? t('versions.probing') : t('versions.probe')}
+                  {busyCheck ? t('versions.checkingUpdate') : t('versions.checkUpdate')}
                 </Button>
                 <Button variant="secondary" type="button" onClick={() => openDir(runtime)}>
                   {t('versions.openDir')}
@@ -564,7 +683,11 @@ export function VersionsView({
       <SourceDialog
         open={sourceOpen}
         runtimes={runtimes}
-        onClose={() => setSourceOpen(false)}
+        initialTarget={sourceTarget}
+        onClose={() => {
+          setSourceOpen(false);
+          setSourceTarget(null);
+        }}
         onInstalled={() => {
           setFilter('all');
           setQuery('');
@@ -572,6 +695,7 @@ export function VersionsView({
         }}
         onPickExisting={() => {
           setSourceOpen(false);
+          setSourceTarget(null);
           openAddDialog();
         }}
         showToast={showToast}
@@ -580,11 +704,22 @@ export function VersionsView({
       <RuntimeDialog
         open={dialogOpen}
         editing={editingRuntime}
+        focusSource={editingFocusSource}
         onClose={() => {
           setDialogOpen(false);
           setEditingRuntime(null);
+          setEditingFocusSource(false);
         }}
         onSaved={(mode) => {
+          if (editingRuntime) {
+            const editedId = editingRuntime.id;
+            setUpdateChecks((prev) => {
+              if (!prev[editedId]) return prev;
+              const next = { ...prev };
+              delete next[editedId];
+              return next;
+            });
+          }
           void refresh();
           showToast(mode === 'edit' ? t('versions.updated') : t('versions.added'), 'success');
         }}

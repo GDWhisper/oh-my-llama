@@ -1356,6 +1356,100 @@ body {
   word-break: break-all;
 }
 
+.github-auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.github-auth-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.github-auth-pill {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+.github-auth-pill.active {
+  background: var(--ok-soft);
+  border-color: transparent;
+  color: var(--ok-ink);
+}
+
+.github-auth-quota {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  font-family: var(--mono);
+}
+
+.github-auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.github-auth-warn {
+  font-size: 12px;
+  color: var(--warn-ink);
+}
+
+.github-auth-compact {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+
+.github-auth-compact--alert {
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
+}
+
+.github-auth-compact-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.github-auth-compact-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+}
+
+.github-auth-compact-label {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.github-auth-quick-tip {
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.github-auth-compact-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .lang-list {
   display: flex;
   flex-direction: row;
@@ -2494,6 +2588,8 @@ button:disabled {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+  /* 与顶部 .header 卡片内部内容（1px 边框 + 18px 内边距）保持 19px 左右对齐基准线 */
+  padding-inline: 19px;
 }
 
 .versions-head h2 {
@@ -2522,7 +2618,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 12px;
+  padding: 8px 18px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -2552,6 +2648,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  padding: 10px 18px;
 }
 
 .versions-toolbar {
@@ -2564,7 +2661,7 @@ button:disabled {
 .versions-search {
   flex: 1 1 220px;
   min-width: 160px;
-  padding: 7px 10px;
+  padding: 7px 18px;
   font: inherit;
   font-size: 13px;
   color: var(--ink);
@@ -2625,7 +2722,7 @@ button:disabled {
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  padding: 14px 16px;
+  padding: 14px 18px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -2789,6 +2886,34 @@ button:disabled {
   gap: 8px;
 }
 
+.runtime-update-ok {
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ok-ink);
+  background: var(--ok-soft);
+  border-radius: var(--radius-pill);
+}
+
+.runtime-update-new {
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-radius: var(--radius-pill);
+}
+
+.runtime-source-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
 .versions-current-note {
   color: var(--ink-3);
 }
@@ -2813,7 +2938,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 12px;
+  padding: 10px 18px;
   font-size: 12.5px;
   color: var(--warn-ink);
   background: var(--warn-soft);
@@ -3045,6 +3170,10 @@ button:disabled {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   cursor: pointer;
+}
+
+.source-card--custom {
+  grid-column: 1 / -1;
 }
 
 .source-card:hover:not(:disabled) {

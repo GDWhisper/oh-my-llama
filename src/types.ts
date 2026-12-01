@@ -144,6 +144,29 @@ export interface AppSettings {
   // 手动开关的时长：0 = 永久，正数 = 分钟数；keep_awake_until 是定时的绝对到期 Unix 秒。
   keep_awake_duration_minutes: number;
   keep_awake_until: number | null;
+  // GitHub API 认证模式：none | gh_cli | token；github_token 仅用于 token 模式。
+  github_auth_mode: string;
+  github_token: string;
+}
+
+export type GithubAuthMode = 'none' | 'gh_cli' | 'token';
+
+export interface GithubAuthStatus {
+  mode: GithubAuthMode | string;
+  has_token: boolean;
+  token_preview: string;
+}
+
+export interface GithubRateLimit {
+  limit: number;
+  remaining: number;
+  reset: number;
+}
+
+export interface GithubAuthCheckResult {
+  status: GithubAuthStatus;
+  rate_limit: GithubRateLimit | null;
+  warning: string;
 }
 
 export type UiTheme = 'default' | 'parchment';
@@ -267,4 +290,19 @@ export interface RuntimeInstallProgress {
 export interface InstallRuntimeResult {
   runtime: RuntimeView;
   warning: string;
+}
+
+export interface RuntimeUpdateCheck {
+  runtime_id: string;
+  repo: string;
+  current_tag: string;
+  current_build: string;
+  latest_tag: string;
+  latest_name: string;
+  published_at: string;
+  prerelease: boolean;
+  release_url: string;
+  status: 'up_to_date' | 'update_available' | 'unknown_current' | 'no_releases';
+  matched_by_build: boolean;
+  has_compatible_assets: boolean;
 }

@@ -893,6 +893,112 @@ pub async fn probe_runtime_exe(path: String) -> Result<ProbeResult, String> {
 }
 
 /// 登记请求：字段与前端 camelCase 对齐，避免九个位置参数。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeSourceInput {
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub tag: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeSnapshot {
+    pub ok: bool,
+    #[serde(default)]
+    pub build: String,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub version_line: String,
+}
+
+/// 解析并规范化 GitHub 仓库输入（支持 `owner/repo` 或 `https://github.com/owner/repo` 等）。
+pub(crate) fn normalize_github_repo(raw: &str) -> Result<String, String> {
+    let mut trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 GitHub 仓库（如 owner/repo）。".to_string());
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return Err("仅支持 GitHub HTTPS 仓库地址或 owner/repo。".to_string());
+        }
+        trimmed = &trimmed[idx + 3..];
+        let rest_lower = trimmed.to_ascii_lowercase();
+        if let Some(after_host) = rest_lower.strip_prefix("github.com/") {
+            let offset = trimmed.len() - after_host.len();
+            trimmed = &trimmed[offset..];
+        } else if let Some(after_host) = rest_lower.strip_prefix("www.github.com/") {
+            let offset = trimmed.len() - after_host.len();
+            trimmed = &trimmed[offset..];
+        } else {
+            return Err("仅支持 github.com 仓库地址。".to_string());
+        }
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(after_host) = lower.strip_prefix("github.com/") {
+            let offset = trimmed.len() - after_host.len();
+            trimmed = &trimmed[offset..];
+        } else if let Some(after_host) = lower.strip_prefix("www.github.com/") {
+            let offset = trimmed.len() - after_host.len();
+            trimmed = &trimmed[offset..];
+        }
+    }
+    let clean = trimmed
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err("GitHub 仓库格式应为 owner/repo。".to_string());
+    }
+    if parts.len() > 2 && !matches!(parts[2], "releases" | "tags" | "tree" | "actions") {
+        return Err("GitHub 仓库格式应为 owner/repo。".to_string());
+    }
+    let owner = parts[0];
+    let repo_raw = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+    let valid_slug = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    };
+    if !valid_slug(owner) || !valid_slug(repo_raw) {
+        return Err("GitHub 仓库名称包含非法字符。".to_string());
+    }
+    Ok(format!("{owner}/{repo_raw}"))
+}
+
+pub(crate) fn resolve_source_input(
+    input: Option<&RuntimeSourceInput>,
+    prev: Option<&RuntimeSource>,
+) -> Result<Option<RuntimeSource>, String> {
+    let Some(src) = input else {
+        return Ok(None);
+    };
+    if src.repo.trim().is_empty() {
+        return Ok(None);
+    }
+    let repo = normalize_github_repo(&src.repo)?;
+    let tag = src.tag.trim().to_string();
+    let preserved_url = prev
+        .filter(|old| {
+            old.kind == "github" && old.repo.eq_ignore_ascii_case(&repo) && old.tag.trim() == tag
+        })
+        .map(|old| old.url.clone())
+        .unwrap_or_default();
+    Ok(Some(RuntimeSource {
+        kind: "github".to_string(),
+        repo,
+        tag,
+        url: preserved_url,
+    }))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddRuntimeInput {
@@ -911,6 +1017,8 @@ pub struct AddRuntimeInput {
     pub commit: String,
     #[serde(default)]
     pub backend: String,
+    #[serde(default)]
+    pub source: Option<RuntimeSourceInput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -926,6 +1034,10 @@ pub struct UpdateRuntimeInput {
     pub exe: String,
     #[serde(default)]
     pub backend: String,
+    #[serde(default)]
+    pub source: Option<RuntimeSourceInput>,
+    #[serde(default)]
+    pub probe: Option<ProbeSnapshot>,
 }
 
 fn resolve_input_exe(root_path: &Path, exe_input: &str) -> PathBuf {
@@ -950,6 +1062,7 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
             version_line,
             commit,
             backend,
+            source,
         } = input;
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -967,6 +1080,7 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
         if !exe_path.is_file() {
             return Err(format!("找不到启动程序：{}", display_path(&exe_path)));
         }
+        let resolved_source = resolve_source_input(source.as_ref(), None)?;
 
         let app_data = crate::resolve_app_data()?;
         let path = store_path(&app_data);
@@ -996,7 +1110,7 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
             version_line: version_line.trim().to_string(),
             commit: commit.trim().to_string(),
             backend: backend.trim().to_string(),
-            source: None,
+            source: resolved_source,
             added_at: chrono::Utc::now().timestamp(),
         };
         store.runtimes.push(entry);
@@ -1039,13 +1153,24 @@ pub(crate) fn update_runtime_in_store(
         .iter_mut()
         .find(|entry| entry.id == input.id)
         .ok_or_else(|| "未找到该版本。".to_string())?;
+    let next_source = resolve_source_input(input.source.as_ref(), entry.source.as_ref())?;
     entry.name = name;
     entry.family = input.family.trim().to_string();
     entry.kind = normalize_kind(&input.kind);
     entry.root = display_path(root_path);
     entry.exe = relative_to_root(root_path, exe_path);
     entry.backend = input.backend.trim().to_string();
-    if let Some(probe) = relocated_probe {
+    entry.source = next_source;
+    let applied_probe = relocated_probe.or_else(|| {
+        input.probe.as_ref().map(|p| ProbeResult {
+            ok: p.ok,
+            build: p.build.trim().to_string(),
+            commit: p.commit.trim().to_string(),
+            version_line: p.version_line.trim().to_string(),
+            error: String::new(),
+        })
+    });
+    if let Some(probe) = applied_probe {
         if probe.ok {
             entry.build = probe.build;
             entry.commit = probe.commit;

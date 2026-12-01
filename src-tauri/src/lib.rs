@@ -276,6 +276,12 @@ pub struct AppSettings {
     // 定时的绝对到期时间（Unix 秒），None = 永久 / 未开启。重启据此判断剩余时间。
     #[serde(default)]
     pub keep_awake_until: Option<i64>,
+    // GitHub API 认证模式：none（匿名）| gh_cli（授权读取本机 gh auth token，仅内存缓存）| token（手动 PAT）。
+    #[serde(default = "default_github_auth_mode")]
+    pub github_auth_mode: String,
+    // 手动配置的 GitHub Personal Access Token（仅 mode == "token" 时使用；gh_cli 模式绝不落盘 token）。
+    #[serde(default)]
+    pub github_token: String,
 }
 
 /// 勾选项缺省 = 全选四项（与设置卡片里四项默认勾选一致）。
@@ -294,6 +300,11 @@ fn default_taskbar_metrics_style() -> String {
 /// 小窗排列缺省 = 单行；与 taskbar_widget::normalize_layout 的兜底同源。
 fn default_taskbar_metrics_layout() -> String {
     taskbar_widget::LAYOUT_SINGLE.to_string()
+}
+
+/// GitHub API 认证模式缺省 = none（匿名访问；需用户显式授权后才读取 gh auth 或使用 Token）。
+pub(crate) fn default_github_auth_mode() -> String {
+    sources::GITHUB_AUTH_NONE.to_string()
 }
 
 // 手写 Default 而非 derive：derive 会把 items 默成空数组，与 serde 的「缺省=全选」
@@ -320,6 +331,8 @@ impl Default for AppSettings {
             keep_awake_display: false,
             keep_awake_duration_minutes: 0,
             keep_awake_until: None,
+            github_auth_mode: default_github_auth_mode(),
+            github_token: String::new(),
         }
     }
 }
@@ -1017,8 +1030,14 @@ pub fn run() {
             migrate_runtime_configs,
             sources::list_runtime_sources,
             sources::list_source_releases,
+            sources::check_runtime_update,
             sources::install_runtime,
-            sources::cancel_runtime_install
+            sources::cancel_runtime_install,
+            sources::get_github_auth_status,
+            sources::authorize_gh_cli,
+            sources::save_github_token,
+            sources::clear_github_auth,
+            sources::check_github_auth
         ])
         .setup(|app| {
             // ── 系统托盘 ────────────────────────────────────────────────
@@ -3822,6 +3841,8 @@ enabled_advanced_params = ["ctx_size"]
             keep_awake_display: false,
             keep_awake_duration_minutes: 0,
             keep_awake_until: None,
+            github_auth_mode: default_github_auth_mode(),
+            github_token: String::new(),
         };
         save_settings_json(&dir, &settings).expect("save settings");
         let loaded = load_settings(&dir);
@@ -5566,6 +5587,8 @@ version: 5412 (deadbeef)\n";
                 root: rt2_dir.to_string_lossy().into_owned(),
                 exe: "llama-server.exe".into(),
                 backend: "Vulkan".into(),
+                source: None,
+                probe: None,
             },
             &rt2_dir,
             &rt2_exe,
@@ -5584,6 +5607,8 @@ version: 5412 (deadbeef)\n";
                 root: rt1_new.to_string_lossy().into_owned(),
                 exe: "llama-serve.exe".into(),
                 backend: "CUDA".into(),
+                source: None,
+                probe: None,
             },
             &rt1_new,
             &rt1_new_exe,
@@ -5819,5 +5844,340 @@ version: 5412 (deadbeef)\n";
         assert_eq!(st.exe_path, "F:/llama/llama-server.exe");
         settle_idle(&mut st, false);
         assert_eq!(st.exe_path, "");
+    }
+
+    #[test]
+    fn github_auth_settings_round_trip_and_legacy_default() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"update_proxy":"","auto_check_updates":false}"#)
+                .expect("parse legacy settings");
+        assert_eq!(legacy.github_auth_mode, "none");
+        assert!(legacy.github_token.is_empty());
+        assert_eq!(AppSettings::default().github_auth_mode, "none");
+        assert!(AppSettings::default().github_token.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("llama_gh_auth_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("OhMyLlama"));
+
+        let gh_settings = AppSettings {
+            github_auth_mode: "gh_cli".into(),
+            ..AppSettings::default()
+        };
+        save_settings_json(&dir, &gh_settings).expect("save gh_cli settings");
+        let loaded_gh = load_settings(&dir);
+        assert_eq!(loaded_gh.github_auth_mode, "gh_cli");
+        assert!(loaded_gh.github_token.is_empty());
+
+        let tok_settings = AppSettings {
+            github_auth_mode: "token".into(),
+            github_token: "ghp_sampleToken12345678".into(),
+            ..AppSettings::default()
+        };
+        save_settings_json(&dir, &tok_settings).expect("save token settings");
+        let loaded_tok = load_settings(&dir);
+        assert_eq!(loaded_tok.github_auth_mode, "token");
+        assert_eq!(loaded_tok.github_token, "ghp_sampleToken12345678");
+
+        // 模拟 save_settings 的整体读-改-写：只改 update_proxy 时不能抹掉 github_auth 字段。
+        let mut updated = load_settings(&dir);
+        updated.update_proxy = "http://127.0.0.1:7897".into();
+        save_settings_json(&dir, &updated).expect("save updated proxy");
+        let after_proxy = load_settings(&dir);
+        assert_eq!(after_proxy.update_proxy, "http://127.0.0.1:7897");
+        assert_eq!(after_proxy.github_auth_mode, "token");
+        assert_eq!(after_proxy.github_token, "ghp_sampleToken12345678");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_auth_helpers_validate_mask_and_status() {
+        use crate::sources::{
+            format_rate_limit_error, mask_token, resolve_auth_from_settings, status_from_settings,
+            validate_manual_token, GithubAuthMode,
+        };
+
+        assert_eq!(GithubAuthMode::parse("gh_cli"), GithubAuthMode::GhCli);
+        assert_eq!(GithubAuthMode::parse("token"), GithubAuthMode::Token);
+        assert_eq!(GithubAuthMode::parse("none"), GithubAuthMode::None);
+        assert_eq!(GithubAuthMode::parse(""), GithubAuthMode::None);
+        assert_eq!(GithubAuthMode::parse("bogus"), GithubAuthMode::None);
+
+        assert_eq!(mask_token(""), "");
+        assert_eq!(mask_token("short"), "••••");
+        assert_eq!(mask_token("ghp_1234567890abcd"), "ghp_••••abcd");
+        assert_eq!(
+            mask_token("令牌测试一二三四五六七八"),
+            "令牌测试••••五六七八"
+        );
+
+        assert_eq!(
+            validate_manual_token("  ghp_valid123456  ").unwrap(),
+            "ghp_valid123456"
+        );
+        assert!(validate_manual_token("   ").is_err());
+        assert!(validate_manual_token("ghp_abc def").is_err());
+        assert!(validate_manual_token("ghp_abc\ndef").is_err());
+
+        let missing_tok = AppSettings {
+            github_auth_mode: "token".into(),
+            github_token: "   ".into(),
+            ..AppSettings::default()
+        };
+        let st_missing = status_from_settings(&missing_tok);
+        assert_eq!(st_missing.mode, "none");
+        assert!(!st_missing.has_token);
+        assert!(st_missing.token_preview.is_empty());
+        assert_eq!(
+            resolve_auth_from_settings(&missing_tok).unwrap(),
+            (GithubAuthMode::None, None)
+        );
+
+        let gh_with_leftover = AppSettings {
+            github_auth_mode: "gh_cli".into(),
+            github_token: "ghp_should_not_leak".into(),
+            ..AppSettings::default()
+        };
+        let st_gh = status_from_settings(&gh_with_leftover);
+        assert_eq!(st_gh.mode, "gh_cli");
+        assert!(!st_gh.has_token);
+        assert!(st_gh.token_preview.is_empty());
+
+        let valid_tok = AppSettings {
+            github_auth_mode: "token".into(),
+            github_token: "github_pat_1234567890xyz".into(),
+            ..AppSettings::default()
+        };
+        let st_valid = status_from_settings(&valid_tok);
+        assert_eq!(st_valid.mode, "token");
+        assert!(st_valid.has_token);
+        assert_eq!(st_valid.token_preview, "gith••••0xyz");
+        assert_eq!(
+            resolve_auth_from_settings(&valid_tok).unwrap(),
+            (
+                GithubAuthMode::Token,
+                Some("github_pat_1234567890xyz".to_string())
+            )
+        );
+
+        assert_eq!(
+            resolve_auth_from_settings(&AppSettings::default()).unwrap(),
+            (GithubAuthMode::None, None)
+        );
+
+        let anon_err =
+            format_rate_limit_error(GithubAuthMode::None, reqwest::StatusCode::FORBIDDEN, true);
+        assert!(anon_err.contains("gh auth"));
+        assert!(anon_err.contains("60"));
+
+        let authed_429 = format_rate_limit_error(
+            GithubAuthMode::GhCli,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            false,
+        );
+        assert!(authed_429.contains("已触发限流"));
+
+        let authed_403_zero =
+            format_rate_limit_error(GithubAuthMode::Token, reqwest::StatusCode::FORBIDDEN, true);
+        assert!(authed_403_zero.contains("已触发限流"));
+
+        let authed_403 =
+            format_rate_limit_error(GithubAuthMode::Token, reqwest::StatusCode::FORBIDDEN, false);
+        assert!(authed_403.contains("HTTP 403"));
+    }
+
+    #[test]
+    fn custom_github_repo_and_update_helpers_behave_accurately() {
+        use crate::runtimes::{
+            normalize_github_repo, resolve_source_input, update_runtime_in_store, ProbeSnapshot,
+            RuntimeEntry, RuntimeSource, RuntimeSourceInput, RuntimeStore, UpdateRuntimeInput,
+        };
+        use crate::sources::{
+            asset_matches_custom_zip, compare_release_status, release_views, resolve_source,
+            GhAsset, GhRelease,
+        };
+
+        assert_eq!(
+            normalize_github_repo("ggml-org/llama.cpp").unwrap(),
+            "ggml-org/llama.cpp"
+        );
+        assert_eq!(
+            normalize_github_repo("https://www.github.com/my-org/llama-fork.git/?tab=1#top")
+                .unwrap(),
+            "my-org/llama-fork"
+        );
+        assert_eq!(
+            normalize_github_repo("github.com/my-org/llama-fork/tree/main").unwrap(),
+            "my-org/llama-fork"
+        );
+        assert!(normalize_github_repo("").is_err());
+        assert!(normalize_github_repo("only-owner").is_err());
+        assert!(normalize_github_repo("owner/.git").is_err());
+        assert!(normalize_github_repo("https://gitlab.com/a/b").is_err());
+        assert!(normalize_github_repo("../evil/repo").is_err());
+        assert!(normalize_github_repo("owner/repo/issues/1").is_err());
+
+        let prev = RuntimeSource {
+            kind: "github".into(),
+            repo: "ggml-org/llama.cpp".into(),
+            tag: "b5000".into(),
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b5000/pkg.zip".into(),
+        };
+        let same = resolve_source_input(
+            Some(&RuntimeSourceInput {
+                repo: "https://github.com/GGML-ORG/llama.cpp".into(),
+                tag: "b5000".into(),
+            }),
+            Some(&prev),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(same.url, prev.url);
+
+        let changed_tag = resolve_source_input(
+            Some(&RuntimeSourceInput {
+                repo: "ggml-org/llama.cpp".into(),
+                tag: "b5100".into(),
+            }),
+            Some(&prev),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(changed_tag.url.is_empty());
+
+        let cleared = resolve_source_input(None, Some(&prev)).unwrap();
+        assert!(cleared.is_none());
+
+        let builtin = resolve_source(None, Some("https://github.com/ggml-org/llama.cpp")).unwrap();
+        assert!(builtin.is_builtin);
+        assert_eq!(builtin.id, "official");
+
+        let custom = resolve_source(Some("custom"), Some("myuser/llama-adaptive-kv")).unwrap();
+        assert!(!custom.is_builtin);
+        assert_eq!(custom.repo, "myuser/llama-adaptive-kv");
+        assert_eq!(custom.name, "llama-adaptive-kv");
+
+        assert_eq!(
+            compare_release_status("b5000", "", "B5000"),
+            ("up_to_date", false)
+        );
+        assert_eq!(
+            compare_release_status("b5000", "", "b5001"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("", "5120", "b5120"),
+            ("up_to_date", true)
+        );
+        assert_eq!(
+            compare_release_status("", "5100", "b5120"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("", "", "v0.1.0"),
+            ("unknown_current", false)
+        );
+
+        assert!(asset_matches_custom_zip("my-fork-release.zip"));
+        assert!(!asset_matches_custom_zip("cudart-win-x64.zip"));
+        assert!(!asset_matches_custom_zip("my-fork-win32.zip"));
+        #[cfg(target_os = "windows")]
+        {
+            assert!(!asset_matches_custom_zip("my-fork-linux-x64.zip"));
+            assert!(!asset_matches_custom_zip("my-fork-osx-arm64.zip"));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        assert!(!asset_matches_custom_zip("my-fork-win-arm64.zip"));
+
+        // 内置源会跳过无兼容资产的 release；自定义源保留以便展示发布页或非标准命名包。
+        let no_asset_release = GhRelease {
+            tag_name: "v1.0".into(),
+            name: Some("v1.0".into()),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![GhAsset {
+                name: "source.tar.gz".into(),
+                size: 100,
+                browser_download_url:
+                    "https://github.com/custom/fork/releases/download/v1.0/source.tar.gz".into(),
+            }],
+        };
+        assert!(release_views(&builtin, vec![no_asset_release.clone()], &[]).is_empty());
+        let custom_views = release_views(&custom, vec![no_asset_release], &[]);
+        assert_eq!(custom_views.len(), 1);
+        assert!(custom_views[0].assets.is_empty());
+
+        // 验证编辑时同步写入自定义 source 与 probe 快照，以及传入 None 时清空 source。
+        let dir = test_temp_dir("custom_source_update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let mut store = RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "rt".into(),
+            name: "RT".into(),
+            family: String::new(),
+            kind: "fork".into(),
+            root: dir.to_string_lossy().replace('\\', "/"),
+            exe: "llama-server.exe".into(),
+            managed: false,
+            build: String::new(),
+            version_line: String::new(),
+            commit: String::new(),
+            backend: String::new(),
+            source: None,
+            added_at: 1,
+        });
+        let updated = update_runtime_in_store(
+            &mut store,
+            &UpdateRuntimeInput {
+                id: "rt".into(),
+                name: "RT".into(),
+                family: "fork".into(),
+                kind: "fork".into(),
+                root: dir.to_string_lossy().into_owned(),
+                exe: "llama-server.exe".into(),
+                backend: "CUDA".into(),
+                source: Some(RuntimeSourceInput {
+                    repo: "https://github.com/custom/fork".into(),
+                    tag: "v1.0.0".into(),
+                }),
+                probe: Some(ProbeSnapshot {
+                    ok: true,
+                    build: "4200".into(),
+                    commit: "deadbeef".into(),
+                    version_line: "version: 4200 (deadbeef)".into(),
+                }),
+            },
+            &dir,
+            &exe,
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated.build, "4200");
+        assert_eq!(updated.source.as_ref().unwrap().repo, "custom/fork");
+        assert_eq!(updated.source.as_ref().unwrap().tag, "v1.0.0");
+
+        let cleared_entry = update_runtime_in_store(
+            &mut store,
+            &UpdateRuntimeInput {
+                id: "rt".into(),
+                name: "RT".into(),
+                family: "fork".into(),
+                kind: "fork".into(),
+                root: dir.to_string_lossy().into_owned(),
+                exe: "llama-server.exe".into(),
+                backend: "CUDA".into(),
+                source: None,
+                probe: None,
+            },
+            &dir,
+            &exe,
+            None,
+        )
+        .unwrap();
+        assert!(cleared_entry.source.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

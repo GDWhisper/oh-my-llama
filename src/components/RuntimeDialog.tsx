@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useI18n, type MessageKey } from '../i18n';
 import { fileBaseName, meaningfulFolderName, pathKey } from '../lib/runtimeUtils';
 import { Button } from './Button';
-import type { AddRuntimeInput, UpdateRuntimeInput } from '../hooks/useRuntimes';
-import type { RuntimeDetect, RuntimeProbe, RuntimeView } from '../types';
+import type { AddRuntimeInput, RuntimeSourceInput, UpdateRuntimeInput } from '../hooks/useRuntimes';
+import type {
+  RuntimeDetect,
+  RuntimeProbe,
+  RuntimeSourceInfo,
+  RuntimeSourcesView,
+  RuntimeView,
+} from '../types';
 
 type RuntimeKind = 'official' | 'fork' | 'custom';
 
@@ -32,6 +39,7 @@ function relativeCandidateLabel(candidate: string, root: string): string {
 interface Props {
   open: boolean;
   editing?: RuntimeView | null;
+  focusSource?: boolean;
   onClose: () => void;
   onSaved: (mode: 'add' | 'edit') => void;
   detect: (path: string) => Promise<RuntimeDetect>;
@@ -43,12 +51,13 @@ interface Props {
 /**
  * 登记或编辑本地版本（官方构建或任意 fork）。
  * - 新增模式：选目录后自动扫描（最多两层子目录）、识别加速后端并探测 --version。
- * - 编辑模式：预填既有信息，支持改名/家族/后端/分类，或在目录移动后重新定位。
+ * - 编辑模式：预填既有信息，支持改名/家族/后端/分类/更新源、重读本地版本，或在目录移动后重新定位。
  * - 始终保留「更改启动程序」及候选快速切换芯片；异步操作均带 session 守卫防止关窗重开竞态。
  */
 export function RuntimeDialog({
   open,
   editing = null,
+  focusSource = false,
   onClose,
   onSaved,
   detect,
@@ -62,10 +71,15 @@ export function RuntimeDialog({
   const [candidates, setCandidates] = useState<string[]>([]);
   const [exe, setExe] = useState('');
   const [probe, setProbe] = useState<RuntimeProbe | null>(null);
+  const [reprobed, setReprobed] = useState(false);
   const [name, setName] = useState('');
   const [family, setFamily] = useState('');
   const [backend, setBackend] = useState('');
   const [kind, setKind] = useState<RuntimeKind>('fork');
+  const [builtinSources, setBuiltinSources] = useState<RuntimeSourceInfo[]>([]);
+  const [sourceMode, setSourceMode] = useState('none');
+  const [sourceRepo, setSourceRepo] = useState('');
+  const [sourceTag, setSourceTag] = useState('');
   const [scanning, setScanning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -75,9 +89,32 @@ export function RuntimeDialog({
   const lastAutoNameRef = useRef('');
   // 每次打开 / 关闭 / 切换 editing 对象递增，丢弃过期异步回调结果。
   const sessionRef = useRef(0);
+  const initialEditingRepoRef = useRef('');
+  const sourceSectionRef = useRef<HTMLDivElement | null>(null);
+  const sourceSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const isEdit = Boolean(editing);
   const busy = scanning || submitting;
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    invoke<RuntimeSourcesView>('list_runtime_sources')
+      .then((view) => {
+        if (!alive) return;
+        setBuiltinSources(view.sources);
+        const initRepo = initialEditingRepoRef.current;
+        if (!initRepo) return;
+        const match = view.sources.find((s) => s.repo.toLowerCase() === initRepo.toLowerCase());
+        if (match) {
+          setSourceMode((prev) => (prev === 'custom' ? match.id : prev));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     sessionRef.current += 1;
@@ -99,29 +136,58 @@ export function RuntimeDialog({
             }
           : null,
       );
+      setReprobed(false);
       setName(editing.name);
       setFamily(editing.family);
       setBackend(editing.backend);
       setKind(normalizeKind(editing.kind));
+      if (editing.source?.kind === 'github' && editing.source.repo.trim()) {
+        const repoVal = editing.source.repo.trim();
+        initialEditingRepoRef.current = repoVal;
+        const match = builtinSources.find((s) => s.repo.toLowerCase() === repoVal.toLowerCase());
+        setSourceMode(match ? match.id : 'custom');
+        setSourceRepo(repoVal);
+        setSourceTag(editing.source.tag ?? '');
+      } else {
+        initialEditingRepoRef.current = '';
+        setSourceMode('none');
+        setSourceRepo('');
+        setSourceTag('');
+      }
       nameTouchedRef.current = true;
       lastAutoNameRef.current = '';
     } else {
+      initialEditingRepoRef.current = '';
       setRoot('');
       setAuto(null);
       setCandidates([]);
       setExe('');
       setProbe(null);
+      setReprobed(false);
       setName('');
       setFamily('');
       setBackend('');
       setKind('fork');
+      setSourceMode('none');
+      setSourceRepo('');
+      setSourceTag('');
       nameTouchedRef.current = false;
       lastAutoNameRef.current = '';
     }
     setScanning(false);
     setSubmitting(false);
     setError('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- builtinSources 异步补全由上一条 effect 处理，避免覆盖用户正在选择的来源
   }, [open, editing]);
+
+  useEffect(() => {
+    if (!open || !focusSource) return;
+    const frame = requestAnimationFrame(() => {
+      sourceSectionRef.current?.scrollIntoView({ block: 'nearest' });
+      sourceSelectRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [open, focusSource]);
 
   useEffect(() => {
     if (!open) return;
@@ -178,15 +244,18 @@ export function RuntimeDialog({
     }
   };
 
-  const runProbeExe = async (targetPath: string) => {
+  const runProbeExe = async (targetPath: string, markReprobed = false) => {
     const sid = sessionRef.current;
     setExe(targetPath);
-    setProbe(null);
+    if (!markReprobed) setProbe(null);
     setScanning(true);
     setError('');
     try {
       const probed = await probeExe(targetPath);
-      if (sid === sessionRef.current) setProbe(probed);
+      if (sid === sessionRef.current) {
+        setProbe(probed);
+        if (markReprobed) setReprobed(true);
+      }
     } catch (err) {
       if (sid === sessionRef.current) setError(String(err));
     } finally {
@@ -207,6 +276,16 @@ export function RuntimeDialog({
     await runProbeExe(candidatePath);
   };
 
+  const buildSourceInput = (): RuntimeSourceInput | null => {
+    if (sourceMode === 'none') return null;
+    if (sourceMode === 'custom') {
+      return { repo: sourceRepo.trim(), tag: sourceTag.trim() };
+    }
+    const matched = builtinSources.find((s) => s.id === sourceMode);
+    const repo = matched?.repo ?? sourceRepo.trim();
+    return repo ? { repo, tag: sourceTag.trim() } : null;
+  };
+
   const submit = async () => {
     if (busy) return;
     if (!exe.trim()) {
@@ -217,6 +296,11 @@ export function RuntimeDialog({
       setError(t('runtimeDialog.needName'));
       return;
     }
+    if (sourceMode === 'custom' && !sourceRepo.trim()) {
+      setError(t('runtimeDialog.needRepo'));
+      return;
+    }
+    const sourcePayload = buildSourceInput();
     const sid = sessionRef.current;
     setSubmitting(true);
     setError('');
@@ -230,6 +314,16 @@ export function RuntimeDialog({
           root,
           exe,
           backend: backend.trim(),
+          source: sourcePayload,
+          probe:
+            reprobed && probe
+              ? {
+                  ok: probe.ok,
+                  build: probe.build,
+                  commit: probe.commit,
+                  versionLine: probe.version_line,
+                }
+              : null,
         });
       } else {
         await add({
@@ -242,6 +336,7 @@ export function RuntimeDialog({
           versionLine: probe?.version_line ?? '',
           commit: probe?.commit ?? '',
           backend: backend.trim(),
+          source: sourcePayload,
         });
       }
       if (sid !== sessionRef.current) return;
@@ -321,6 +416,24 @@ export function RuntimeDialog({
               </code>
               <Button variant="secondary" type="button" onClick={pickExe} disabled={busy}>
                 {exe ? t('runtimeDialog.changeExe') : t('runtimeDialog.pickExe')}
+              </Button>
+            </div>
+          )}
+
+          {exe && (
+            <div className="runtime-dir-row">
+              <span className="runtime-note" title={probe?.version_line || undefined}>
+                {t('runtimeDialog.localVersionValue', {
+                  value: probe?.build ? probe.build : t('versions.buildUnknown'),
+                })}
+              </span>
+              <Button
+                variant="secondary"
+                type="button"
+                disabled={busy}
+                onClick={() => void runProbeExe(exe, true)}
+              >
+                {scanning ? t('runtimeDialog.reprobing') : t('runtimeDialog.reprobe')}
               </Button>
             </div>
           )}
@@ -412,6 +525,66 @@ export function RuntimeDialog({
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="runtime-source-box" ref={sourceSectionRef}>
+            {focusSource && <div className="runtime-scan-warn">{t('versions.needSourceHint')}</div>}
+            <div className="field">
+              <label htmlFor="runtime-source-mode">{t('runtimeDialog.updateSource')}</label>
+              <select
+                id="runtime-source-mode"
+                ref={sourceSelectRef}
+                className="source-select"
+                value={sourceMode}
+                disabled={busy}
+                onChange={(event) => {
+                  const next = event.currentTarget.value;
+                  setSourceMode(next);
+                  const matched = builtinSources.find((s) => s.id === next);
+                  if (matched) {
+                    setSourceRepo(matched.repo);
+                  } else if (next === 'none') {
+                    setSourceRepo('');
+                    setSourceTag('');
+                  }
+                }}
+              >
+                <option value="none">{t('runtimeDialog.sourceNone')}</option>
+                {builtinSources.map((src) => (
+                  <option key={src.id} value={src.id}>
+                    {src.name} ({src.repo})
+                  </option>
+                ))}
+                <option value="custom">{t('runtimeDialog.sourceCustom')}</option>
+              </select>
+            </div>
+
+            {sourceMode === 'custom' && (
+              <div className="field">
+                <label htmlFor="runtime-source-repo">{t('runtimeDialog.sourceRepo')}</label>
+                <input
+                  id="runtime-source-repo"
+                  value={sourceRepo}
+                  disabled={busy}
+                  placeholder={t('runtimeDialog.sourceRepoPlaceholder')}
+                  onChange={(event) => setSourceRepo(event.currentTarget.value)}
+                />
+              </div>
+            )}
+
+            {sourceMode !== 'none' && (
+              <div className="field">
+                <label htmlFor="runtime-source-tag">{t('runtimeDialog.sourceTag')}</label>
+                <input
+                  id="runtime-source-tag"
+                  value={sourceTag}
+                  disabled={busy}
+                  placeholder={t('runtimeDialog.sourceTagPlaceholder')}
+                  onChange={(event) => setSourceTag(event.currentTarget.value)}
+                />
+              </div>
+            )}
+            <p className="source-hint">{t('runtimeDialog.sourceHint')}</p>
           </div>
 
           {error && <div className="runtime-scan-warn">{error}</div>}

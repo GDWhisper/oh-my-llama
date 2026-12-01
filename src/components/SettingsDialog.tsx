@@ -6,6 +6,7 @@ import { useI18n, type MessageKey } from '../i18n';
 import { REPO_URL } from '../lib/repo';
 import { LangSwitch } from './LangSwitch';
 import { Button } from './Button';
+import { GithubAuthPanel } from './GithubAuthPanel';
 import type { AppSettings, UiTheme } from '../types';
 import type { PendingUpdate } from '../hooks/useUpdater';
 import { applyUiTheme, normalizeUiTheme } from '../lib/uiTheme';
@@ -52,6 +53,12 @@ const sectionIcons = {
     <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
       <path d="M14 8a6 6 0 1 1-6-6c1.68 0 3.29.67 4.49 1.83L14 5.33" />
       <path d="M14 2v3.33h-3.33" />
+    </svg>
+  ),
+  githubAuth: (
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+      <circle cx="5.6" cy="8.4" r="3.1" />
+      <path d="M8.7 8.4h5.5M12.2 8.4v2.2M14.2 8.4v1.6" />
     </svg>
   ),
   windowClose: (
@@ -575,6 +582,17 @@ export function SettingsDialog({
                   <div className="settings-proxy-ok">{t('settings.updateProxySaved')}</div>
                 )}
                 {proxyError && <div className="settings-proxy-err">{proxyError}</div>}
+              </div>
+
+              <div className="settings-section">
+                <div className="settings-section-head">
+                  <span className="settings-label">
+                    {sectionIcons.githubAuth}
+                    {t('githubAuth.title')}
+                  </span>
+                  <span className="settings-hint">{t('githubAuth.hint')}</span>
+                </div>
+                <GithubAuthPanel open={open} />
               </div>
 
               <div className="settings-section">
