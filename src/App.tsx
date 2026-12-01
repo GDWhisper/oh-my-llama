@@ -364,6 +364,7 @@ export default function App() {
   const openVersionsView = () => {
     setView('versions');
     void runtimesState.refresh();
+    void invoke('ensure_github_auto_auth').catch(() => {});
   };
 
   // 把解析出的套用计划真正写入配置：已知 flag 落到对应字段并启用高级键，

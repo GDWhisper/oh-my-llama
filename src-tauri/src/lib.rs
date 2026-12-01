@@ -279,6 +279,9 @@ pub struct AppSettings {
     // GitHub API 认证模式：none（匿名）| gh_cli（授权读取本机 gh auth token，仅内存缓存）| token（手动 PAT）。
     #[serde(default = "default_github_auth_mode")]
     pub github_auth_mode: String,
+    // 永久授权：开启后进入版本页面时自动读取本机 gh auth；Token 仍只缓存在内存中。
+    #[serde(default)]
+    pub github_auto_authorize_gh: bool,
     // 手动配置的 GitHub Personal Access Token（仅 mode == "token" 时使用；gh_cli 模式绝不落盘 token）。
     #[serde(default)]
     pub github_token: String,
@@ -332,6 +335,7 @@ impl Default for AppSettings {
             keep_awake_duration_minutes: 0,
             keep_awake_until: None,
             github_auth_mode: default_github_auth_mode(),
+            github_auto_authorize_gh: false,
             github_token: String::new(),
         }
     }
@@ -1034,6 +1038,8 @@ pub fn run() {
             sources::install_runtime,
             sources::cancel_runtime_install,
             sources::get_github_auth_status,
+            sources::set_github_auto_authorize,
+            sources::ensure_github_auto_auth,
             sources::authorize_gh_cli,
             sources::save_github_token,
             sources::clear_github_auth,
@@ -3842,6 +3848,7 @@ enabled_advanced_params = ["ctx_size"]
             keep_awake_duration_minutes: 0,
             keep_awake_until: None,
             github_auth_mode: default_github_auth_mode(),
+            github_auto_authorize_gh: false,
             github_token: String::new(),
         };
         save_settings_json(&dir, &settings).expect("save settings");
@@ -5852,8 +5859,10 @@ version: 5412 (deadbeef)\n";
             serde_json::from_str(r#"{"update_proxy":"","auto_check_updates":false}"#)
                 .expect("parse legacy settings");
         assert_eq!(legacy.github_auth_mode, "none");
+        assert!(!legacy.github_auto_authorize_gh);
         assert!(legacy.github_token.is_empty());
         assert_eq!(AppSettings::default().github_auth_mode, "none");
+        assert!(!AppSettings::default().github_auto_authorize_gh);
         assert!(AppSettings::default().github_token.is_empty());
 
         let dir = std::env::temp_dir().join(format!("llama_gh_auth_test_{}", std::process::id()));
@@ -5861,11 +5870,13 @@ version: 5412 (deadbeef)\n";
 
         let gh_settings = AppSettings {
             github_auth_mode: "gh_cli".into(),
+            github_auto_authorize_gh: true,
             ..AppSettings::default()
         };
         save_settings_json(&dir, &gh_settings).expect("save gh_cli settings");
         let loaded_gh = load_settings(&dir);
         assert_eq!(loaded_gh.github_auth_mode, "gh_cli");
+        assert!(loaded_gh.github_auto_authorize_gh);
         assert!(loaded_gh.github_token.is_empty());
 
         let tok_settings = AppSettings {
@@ -5885,6 +5896,7 @@ version: 5412 (deadbeef)\n";
         let after_proxy = load_settings(&dir);
         assert_eq!(after_proxy.update_proxy, "http://127.0.0.1:7897");
         assert_eq!(after_proxy.github_auth_mode, "token");
+        assert!(!after_proxy.github_auto_authorize_gh);
         assert_eq!(after_proxy.github_token, "ghp_sampleToken12345678");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -5893,8 +5905,9 @@ version: 5412 (deadbeef)\n";
     #[test]
     fn github_auth_helpers_validate_mask_and_status() {
         use crate::sources::{
-            format_rate_limit_error, mask_token, resolve_auth_from_settings, status_from_settings,
-            validate_manual_token, GithubAuthMode,
+            apply_auto_authorize_setting, format_rate_limit_error, mask_token,
+            resolve_auth_from_settings, status_from_settings, validate_manual_token,
+            GithubAuthMode,
         };
 
         assert_eq!(GithubAuthMode::parse("gh_cli"), GithubAuthMode::GhCli);
@@ -5927,6 +5940,7 @@ version: 5412 (deadbeef)\n";
         let st_missing = status_from_settings(&missing_tok);
         assert_eq!(st_missing.mode, "none");
         assert!(!st_missing.has_token);
+        assert!(!st_missing.auto_authorize_gh);
         assert!(st_missing.token_preview.is_empty());
         assert_eq!(
             resolve_auth_from_settings(&missing_tok).unwrap(),
@@ -5935,12 +5949,14 @@ version: 5412 (deadbeef)\n";
 
         let gh_with_leftover = AppSettings {
             github_auth_mode: "gh_cli".into(),
+            github_auto_authorize_gh: true,
             github_token: "ghp_should_not_leak".into(),
             ..AppSettings::default()
         };
         let st_gh = status_from_settings(&gh_with_leftover);
         assert_eq!(st_gh.mode, "gh_cli");
         assert!(!st_gh.has_token);
+        assert!(st_gh.auto_authorize_gh);
         assert!(st_gh.token_preview.is_empty());
 
         let valid_tok = AppSettings {
@@ -5951,7 +5967,24 @@ version: 5412 (deadbeef)\n";
         let st_valid = status_from_settings(&valid_tok);
         assert_eq!(st_valid.mode, "token");
         assert!(st_valid.has_token);
+        assert!(!st_valid.auto_authorize_gh);
         assert_eq!(st_valid.token_preview, "gith••••0xyz");
+
+        let mut auto_from_token = valid_tok.clone();
+        apply_auto_authorize_setting(&mut auto_from_token, true);
+        assert_eq!(auto_from_token.github_auth_mode, "gh_cli");
+        assert!(auto_from_token.github_auto_authorize_gh);
+        assert!(auto_from_token.github_token.is_empty());
+
+        let mut manual_token = valid_tok.clone();
+        apply_auto_authorize_setting(&mut manual_token, false);
+        assert_eq!(manual_token.github_auth_mode, "token");
+        assert!(!manual_token.github_auto_authorize_gh);
+        assert_eq!(manual_token.github_token, valid_tok.github_token);
+
+        apply_auto_authorize_setting(&mut auto_from_token, false);
+        assert_eq!(auto_from_token.github_auth_mode, "none");
+        assert!(!auto_from_token.github_auto_authorize_gh);
         assert_eq!(
             resolve_auth_from_settings(&valid_tok).unwrap(),
             (

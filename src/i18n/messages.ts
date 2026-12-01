@@ -565,7 +565,7 @@ export const zh = {
   'settings.close': '关闭设置',
   'settings.updateProxy': '更新与下载代理',
   'settings.updateProxyHint':
-    '留空则更新与版本下载直接走系统网络（不使用任何代理）；填写地址后，两者都经由该代理。',
+    'Oh My Llama 自身更新与 llama.cpp 版本下载共用此代理。留空时使用系统默认网络设置；填写后两者都通过该代理。',
   'settings.updateProxySaved': '已保存，下次检查更新即生效。',
 
   // GitHub API 认证
@@ -592,6 +592,11 @@ export const zh = {
   'githubAuth.collapse': '收起',
   'githubAuth.compactLabel': 'GitHub 认证：',
   'githubAuth.quickTip': '授权读取本机 gh auth 或填写 Token 可避免匿名 60 次/小时限流：',
+  'githubAuth.autoAuthorize': '永久授权读取本机 gh auth',
+  'githubAuth.autoAuthorizeHint':
+    '开启后将使用本机 gh auth，并清除已保存的手动 Token；进入版本页面时自动读取，Token 仅缓存在内存中。',
+  'githubAuth.autoEnabled': '已开启永久授权，进入版本页面时会自动读取本机 gh auth。',
+  'githubAuth.autoDisabled': '已关闭永久授权。',
 
   // 更新（方案 A：手动检查、可见可取消）
   'update.check': '检查更新',
@@ -1466,7 +1471,7 @@ export const en: Record<MessageKey, string> = {
   'settings.close': 'Close Settings',
   'settings.updateProxy': 'Update & download proxy',
   'settings.updateProxyHint':
-    'Leave empty to let updates and version downloads use the system network directly; otherwise both go through this address.',
+    'Shared by Oh My Llama updates and llama.cpp version downloads. Leave empty to use the system default network settings, or enter a proxy address to route both through it.',
   'settings.updateProxySaved': 'Saved. Takes effect on the next update check.',
 
   // GitHub API authentication
@@ -1494,6 +1499,12 @@ export const en: Record<MessageKey, string> = {
   'githubAuth.compactLabel': 'GitHub auth: ',
   'githubAuth.quickTip':
     'Authorize local gh auth or add a Token to avoid the 60/hr anonymous limit:',
+  'githubAuth.autoAuthorize': 'Permanently authorize local gh auth',
+  'githubAuth.autoAuthorizeHint':
+    'When enabled, local gh auth is used and any saved manual Token is cleared. It is read automatically on the versions page; the token stays in memory and is never written to disk.',
+  'githubAuth.autoEnabled':
+    'Permanent authorization enabled. Local gh auth will be read automatically on the versions page.',
+  'githubAuth.autoDisabled': 'Permanent authorization disabled.',
 
   // 更新（方案 A：手动检查、可见可取消）
   'update.check': 'Check for updates',

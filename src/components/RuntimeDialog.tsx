@@ -117,6 +117,12 @@ export function RuntimeDialog({
   }, [open]);
 
   useEffect(() => {
+    if (!open || sourceMode !== 'official') return;
+    const official = builtinSources.find((source) => source.id === 'official');
+    if (official) setSourceRepo(official.repo);
+  }, [open, sourceMode, builtinSources]);
+
+  useEffect(() => {
     sessionRef.current += 1;
     if (!open) return;
 
@@ -140,7 +146,8 @@ export function RuntimeDialog({
       setName(editing.name);
       setFamily(editing.family);
       setBackend(editing.backend);
-      setKind(normalizeKind(editing.kind));
+      const editingKind = normalizeKind(editing.kind);
+      setKind(editingKind);
       if (editing.source?.kind === 'github' && editing.source.repo.trim()) {
         const repoVal = editing.source.repo.trim();
         initialEditingRepoRef.current = repoVal;
@@ -150,7 +157,7 @@ export function RuntimeDialog({
         setSourceTag(editing.source.tag ?? '');
       } else {
         initialEditingRepoRef.current = '';
-        setSourceMode('none');
+        setSourceMode(editingKind === 'official' ? 'official' : 'none');
         setSourceRepo('');
         setSourceTag('');
       }
@@ -519,7 +526,13 @@ export function RuntimeDialog({
                   aria-checked={kind === option.value}
                   disabled={busy}
                   className={`runtime-kind-btn${kind === option.value ? ' active' : ''}`}
-                  onClick={() => setKind(option.value)}
+                  onClick={() => {
+                    if (option.value === kind) return;
+                    setKind(option.value);
+                    if (option.value === 'official' && sourceMode === 'none') {
+                      setSourceMode('official');
+                    }
+                  }}
                 >
                   {t(option.label)}
                 </button>

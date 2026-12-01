@@ -49,6 +49,8 @@ static RELEASE_CACHE: Mutex<Option<ReleaseCache>> = Mutex::new(None);
 static GH_CLI_TOKEN_CACHE: Mutex<Option<String>> = Mutex::new(None);
 /// 每次清除/切换认证时递增，防止并发中的 `gh auth token` 在清除后把旧 token 写回缓存。
 static GH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// 防止快速反复切换版本页时并发触发多次自动读取。
+static GH_AUTO_AUTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// 当前安装的取消旗标。同一时间只允许一个安装，并发请求会被明确拒绝。
 static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
@@ -259,6 +261,7 @@ pub struct GithubAuthStatus {
     pub mode: String,
     pub has_token: bool,
     pub token_preview: String,
+    pub auto_authorize_gh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -861,6 +864,7 @@ pub(crate) fn status_from_settings(settings: &crate::AppSettings) -> GithubAuthS
         } else {
             String::new()
         },
+        auto_authorize_gh: settings.github_auto_authorize_gh,
     }
 }
 
@@ -880,6 +884,11 @@ fn cache_gh_token(token: &str, expected_epoch: Option<u64>) {
         }
         *guard = Some(token.to_string());
     }
+}
+
+fn cached_gh_token() -> Option<String> {
+    let guard = GH_CLI_TOKEN_CACHE.lock().ok()?;
+    guard.as_ref().filter(|token| !token.is_empty()).cloned()
 }
 
 /// 仅在用户显式授权 `gh_cli` 模式或点击「授权读取」时调用，绝不静默探测凭据。
@@ -1101,40 +1110,99 @@ pub fn get_github_auth_status() -> Result<GithubAuthStatus, String> {
     Ok(status_from_settings(&settings))
 }
 
+fn authorize_gh_cli_blocking() -> Result<GithubAuthCheckResult, String> {
+    let token = read_gh_cli_token_raw()?;
+    let (rate_limit, warning) =
+        match fetch_rate_limit_with_token(Some(&token), GithubAuthMode::GhCli) {
+            Ok(rl) => (Some(rl), String::new()),
+            Err(RateLimitError::Unauthorized) => {
+                clear_gh_token_cache();
+                return Err(
+                    "本机 gh 返回的凭证已被 GitHub 拒绝（401），请重新运行 gh auth login。"
+                        .to_string(),
+                );
+            }
+            Err(RateLimitError::Other(msg)) => (
+                None,
+                format!("已授权读取本机 gh auth，但暂时无法校验配额：{msg}"),
+            ),
+        };
+    clear_gh_token_cache();
+    cache_gh_token(&token, None);
+    let app_data = crate::resolve_app_data()?;
+    let mut settings = crate::load_settings(&app_data);
+    settings.github_auth_mode = GITHUB_AUTH_GH_CLI.to_string();
+    settings.github_token.clear();
+    crate::save_settings_json(&app_data, &settings)?;
+    Ok(GithubAuthCheckResult {
+        status: status_from_settings(&settings),
+        rate_limit,
+        warning,
+    })
+}
+
 #[tauri::command]
 pub async fn authorize_gh_cli() -> Result<GithubAuthCheckResult, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let token = read_gh_cli_token_raw()?;
-        let (rate_limit, warning) =
-            match fetch_rate_limit_with_token(Some(&token), GithubAuthMode::GhCli) {
-                Ok(rl) => (Some(rl), String::new()),
-                Err(RateLimitError::Unauthorized) => {
-                    clear_gh_token_cache();
-                    return Err(
-                        "本机 gh 返回的凭证已被 GitHub 拒绝（401），请重新运行 gh auth login。"
-                            .to_string(),
-                    );
-                }
-                Err(RateLimitError::Other(msg)) => (
-                    None,
-                    format!("已授权读取本机 gh auth，但暂时无法校验配额：{msg}"),
-                ),
-            };
-        clear_gh_token_cache();
-        cache_gh_token(&token, None);
-        let app_data = crate::resolve_app_data()?;
-        let mut settings = crate::load_settings(&app_data);
+    tauri::async_runtime::spawn_blocking(authorize_gh_cli_blocking)
+        .await
+        .map_err(|err| format!("授权读取 gh auth 失败：{err}"))?
+}
+
+pub(crate) fn apply_auto_authorize_setting(settings: &mut crate::AppSettings, enabled: bool) {
+    settings.github_auto_authorize_gh = enabled;
+    if enabled {
         settings.github_auth_mode = GITHUB_AUTH_GH_CLI.to_string();
         settings.github_token.clear();
-        crate::save_settings_json(&app_data, &settings)?;
-        Ok(GithubAuthCheckResult {
-            status: status_from_settings(&settings),
-            rate_limit,
-            warning,
-        })
+    } else if settings.github_auth_mode == GITHUB_AUTH_GH_CLI {
+        settings.github_auth_mode = GITHUB_AUTH_NONE.to_string();
+    }
+}
+
+#[tauri::command]
+pub fn set_github_auto_authorize(enabled: bool) -> Result<GithubAuthStatus, String> {
+    let app_data = crate::resolve_app_data()?;
+    let mut settings = crate::load_settings(&app_data);
+    clear_gh_token_cache();
+    apply_auto_authorize_setting(&mut settings, enabled);
+    crate::save_settings_json(&app_data, &settings)?;
+    Ok(status_from_settings(&settings))
+}
+
+#[tauri::command]
+pub async fn ensure_github_auto_auth() -> Result<GithubAuthCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let app_data = crate::resolve_app_data()?;
+        let settings = crate::load_settings(&app_data);
+        if !settings.github_auto_authorize_gh {
+            return Ok(GithubAuthCheckResult {
+                status: status_from_settings(&settings),
+                rate_limit: None,
+                warning: String::new(),
+            });
+        }
+        if cached_gh_token().is_some() {
+            return Ok(GithubAuthCheckResult {
+                status: status_from_settings(&settings),
+                rate_limit: None,
+                warning: String::new(),
+            });
+        }
+        if GH_AUTO_AUTH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(GithubAuthCheckResult {
+                status: status_from_settings(&settings),
+                rate_limit: None,
+                warning: String::new(),
+            });
+        }
+        let result = authorize_gh_cli_blocking();
+        GH_AUTO_AUTH_IN_FLIGHT.store(false, Ordering::Release);
+        result
     })
     .await
-    .map_err(|err| format!("授权读取 gh auth 失败：{err}"))?
+    .map_err(|err| format!("自动读取 gh auth 失败：{err}"))?
 }
 
 #[tauri::command]
@@ -1155,6 +1223,7 @@ pub async fn save_github_token(token: String) -> Result<GithubAuthCheckResult, S
         let app_data = crate::resolve_app_data()?;
         let mut settings = crate::load_settings(&app_data);
         settings.github_auth_mode = GITHUB_AUTH_TOKEN.to_string();
+        settings.github_auto_authorize_gh = false;
         settings.github_token = clean;
         crate::save_settings_json(&app_data, &settings)?;
         Ok(GithubAuthCheckResult {
@@ -1176,6 +1245,7 @@ pub fn clear_github_auth() -> Result<GithubAuthStatus, String> {
     let app_data = crate::resolve_app_data()?;
     let mut settings = crate::load_settings(&app_data);
     settings.github_auth_mode = GITHUB_AUTH_NONE.to_string();
+    settings.github_auto_authorize_gh = false;
     settings.github_token.clear();
     crate::save_settings_json(&app_data, &settings)?;
     Ok(status_from_settings(&settings))

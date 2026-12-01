@@ -146,6 +146,7 @@ export interface AppSettings {
   keep_awake_until: number | null;
   // GitHub API 认证模式：none | gh_cli | token；github_token 仅用于 token 模式。
   github_auth_mode: string;
+  github_auto_authorize_gh: boolean;
   github_token: string;
 }
 
@@ -155,6 +156,7 @@ export interface GithubAuthStatus {
   mode: GithubAuthMode | string;
   has_token: boolean;
   token_preview: string;
+  auto_authorize_gh: boolean;
 }
 
 export interface GithubRateLimit {

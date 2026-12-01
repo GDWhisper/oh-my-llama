@@ -14,7 +14,7 @@ interface Props {
   onCleared?: () => void;
 }
 
-type BusyAction = 'gh' | 'token' | 'check' | 'clear' | null;
+type BusyAction = 'gh' | 'token' | 'check' | 'clear' | 'auto' | null;
 
 /**
  * GitHub API 认证面板（设置浮窗与下载弹窗共用）：
@@ -63,6 +63,7 @@ export function GithubAuthPanel({
   }, [open]);
 
   const mode = status?.mode ?? 'none';
+  const autoAuthorize = Boolean(status?.auto_authorize_gh);
   const statusText =
     mode === 'gh_cli'
       ? t('githubAuth.statusGhCli')
@@ -72,6 +73,27 @@ export function GithubAuthPanel({
 
   const isDisabled = disabled || busy !== null;
   const showControls = !compact || expanded || forceExpanded || Boolean(warning);
+
+  const toggleAutoAuthorize = async () => {
+    const next = !autoAuthorize;
+    setBusy('auto');
+    setOkMessage('');
+    setWarning('');
+    setError('');
+    try {
+      const nextStatus = await invoke<GithubAuthStatus>('set_github_auto_authorize', {
+        enabled: next,
+      });
+      if (!activeRef.current) return;
+      setStatus(nextStatus);
+      setRateLimit(null);
+      setOkMessage(t(next ? 'githubAuth.autoEnabled' : 'githubAuth.autoDisabled'));
+    } catch (err) {
+      if (activeRef.current) setError(String(err));
+    } finally {
+      if (activeRef.current) setBusy(null);
+    }
+  };
 
   const authorizeGh = async () => {
     setBusy('gh');
@@ -157,6 +179,21 @@ export function GithubAuthPanel({
 
   const controls = (
     <>
+      {!compact && (
+        <>
+          <label className="settings-option-row">
+            <input
+              type="checkbox"
+              className="settings-checkbox"
+              checked={autoAuthorize}
+              disabled={isDisabled}
+              onChange={() => void toggleAutoAuthorize()}
+            />
+            <span className="settings-check-label">{t('githubAuth.autoAuthorize')}</span>
+          </label>
+          <p className="source-hint">{t('githubAuth.autoAuthorizeHint')}</p>
+        </>
+      )}
       <div className="github-auth-actions">
         <Button
           variant="secondary"
