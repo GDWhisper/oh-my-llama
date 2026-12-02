@@ -2904,6 +2904,15 @@ button:disabled {
   border-radius: var(--radius-pill);
 }
 
+.runtime-update-old {
+  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warn-ink);
+  background: var(--warn-soft);
+  border-radius: var(--radius-pill);
+}
+
 .runtime-source-box {
   display: flex;
   flex-direction: column;

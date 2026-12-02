@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import type { RuntimeDetect, RuntimeProbe, RuntimeUpdateCheck, RuntimeView } from '../types';
+import type {
+  RuntimeDetect,
+  RuntimeProbe,
+  RuntimeUpdateChannel,
+  RuntimeUpdateCheck,
+  RuntimeView,
+} from '../types';
 
 export interface RuntimeSourceInput {
   repo: string;
@@ -24,6 +30,7 @@ export interface AddRuntimeInput {
   versionLine: string;
   commit: string;
   backend: string;
+  updateChannel: RuntimeUpdateChannel;
   source?: RuntimeSourceInput | null;
 }
 
@@ -35,6 +42,7 @@ export interface UpdateRuntimeInput {
   root: string;
   exe: string;
   backend: string;
+  updateChannel: RuntimeUpdateChannel;
   source?: RuntimeSourceInput | null;
   probe?: ProbeSnapshotInput | null;
 }

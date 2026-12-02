@@ -10,6 +10,7 @@ import type {
   RuntimeProbe,
   RuntimeSourceInfo,
   RuntimeSourcesView,
+  RuntimeUpdateChannel,
   RuntimeView,
 } from '../types';
 
@@ -76,6 +77,7 @@ export function RuntimeDialog({
   const [family, setFamily] = useState('');
   const [backend, setBackend] = useState('');
   const [kind, setKind] = useState<RuntimeKind>('fork');
+  const [updateChannel, setUpdateChannel] = useState<RuntimeUpdateChannel>('stable');
   const [builtinSources, setBuiltinSources] = useState<RuntimeSourceInfo[]>([]);
   const [sourceMode, setSourceMode] = useState('none');
   const [sourceRepo, setSourceRepo] = useState('');
@@ -148,6 +150,7 @@ export function RuntimeDialog({
       setBackend(editing.backend);
       const editingKind = normalizeKind(editing.kind);
       setKind(editingKind);
+      setUpdateChannel(editing.update_channel === 'prerelease' ? 'prerelease' : 'stable');
       if (editing.source?.kind === 'github' && editing.source.repo.trim()) {
         const repoVal = editing.source.repo.trim();
         initialEditingRepoRef.current = repoVal;
@@ -175,6 +178,7 @@ export function RuntimeDialog({
       setFamily('');
       setBackend('');
       setKind('fork');
+      setUpdateChannel('stable');
       setSourceMode('none');
       setSourceRepo('');
       setSourceTag('');
@@ -321,6 +325,7 @@ export function RuntimeDialog({
           root,
           exe,
           backend: backend.trim(),
+          updateChannel,
           source: sourcePayload,
           probe:
             reprobed && probe
@@ -343,6 +348,7 @@ export function RuntimeDialog({
           versionLine: probe?.version_line ?? '',
           commit: probe?.commit ?? '',
           backend: backend.trim(),
+          updateChannel,
           source: sourcePayload,
         });
       }
@@ -571,6 +577,25 @@ export function RuntimeDialog({
                 <option value="custom">{t('runtimeDialog.sourceCustom')}</option>
               </select>
             </div>
+
+            {sourceMode !== 'none' && (
+              <div className="field">
+                <label htmlFor="runtime-update-channel">{t('versions.updateChannel')}</label>
+                <select
+                  id="runtime-update-channel"
+                  className="source-select"
+                  value={updateChannel}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setUpdateChannel(event.currentTarget.value as RuntimeUpdateChannel)
+                  }
+                >
+                  <option value="stable">{t('versions.channelStable')}</option>
+                  <option value="prerelease">{t('versions.channelPrerelease')}</option>
+                </select>
+                <p className="source-hint">{t('versions.updateChannelHint')}</p>
+              </div>
+            )}
 
             {sourceMode === 'custom' && (
               <div className="field">

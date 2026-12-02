@@ -210,6 +210,7 @@ export interface RuntimeEntry {
   version_line: string;
   commit: string;
   backend: string;
+  update_channel: RuntimeUpdateChannel;
   source: RuntimeSource | null;
   added_at: number;
 }
@@ -294,9 +295,12 @@ export interface InstallRuntimeResult {
   warning: string;
 }
 
+export type RuntimeUpdateChannel = 'stable' | 'prerelease';
+
 export interface RuntimeUpdateCheck {
   runtime_id: string;
   repo: string;
+  channel: RuntimeUpdateChannel;
   current_tag: string;
   current_build: string;
   latest_tag: string;
@@ -304,7 +308,8 @@ export interface RuntimeUpdateCheck {
   published_at: string;
   prerelease: boolean;
   release_url: string;
-  status: 'up_to_date' | 'update_available' | 'unknown_current' | 'no_releases';
+  status:
+    'up_to_date' | 'update_available' | 'older_than_current' | 'unknown_current' | 'no_releases';
   matched_by_build: boolean;
   has_compatible_assets: boolean;
 }

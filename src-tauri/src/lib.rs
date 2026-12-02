@@ -5186,6 +5186,7 @@ enabled_advanced_params = ["ctx_size"]
         assert_eq!(store.schema, 1);
         assert!(!store.classified);
         assert_eq!(store.runtimes[0].kind, "fork");
+        assert_eq!(store.runtimes[0].update_channel, "stable");
         assert!(!store.runtimes[0].managed);
         assert_eq!(store.runtimes[0].backend, "");
     }
@@ -5206,6 +5207,7 @@ enabled_advanced_params = ["ctx_size"]
                 version_line: String::new(),
                 commit: String::new(),
                 backend: String::new(),
+                update_channel: "stable".into(),
                 source: None,
                 added_at: 0,
             }
@@ -5360,12 +5362,14 @@ enabled_advanced_params = ["ctx_size"]
             version_line: "version: 100 (abc)".into(),
             commit: "abc".into(),
             backend: "CUDA".into(),
+            update_channel: "prerelease".into(),
             source: None,
             added_at: 1,
         });
         save_store(&path, &store).expect("atomic save should succeed");
         let loaded = load_store_checked(&path).expect("saved store should load");
         assert_eq!(loaded.runtimes, store.runtimes);
+        assert_eq!(loaded.runtimes[0].update_channel, "prerelease");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -5564,6 +5568,7 @@ version: 5412 (deadbeef)\n";
             version_line: "version: 100 (aaa)".into(),
             commit: "aaa".into(),
             backend: String::new(),
+            update_channel: "stable".into(),
             source: None,
             added_at: 1,
         });
@@ -5579,6 +5584,7 @@ version: 5412 (deadbeef)\n";
             version_line: String::new(),
             commit: String::new(),
             backend: String::new(),
+            update_channel: "stable".into(),
             source: None,
             added_at: 2,
         });
@@ -5594,6 +5600,7 @@ version: 5412 (deadbeef)\n";
                 root: rt2_dir.to_string_lossy().into_owned(),
                 exe: "llama-server.exe".into(),
                 backend: "Vulkan".into(),
+                update_channel: "stable".into(),
                 source: None,
                 probe: None,
             },
@@ -5614,6 +5621,7 @@ version: 5412 (deadbeef)\n";
                 root: rt1_new.to_string_lossy().into_owned(),
                 exe: "llama-serve.exe".into(),
                 backend: "CUDA".into(),
+                update_channel: "stable".into(),
                 source: None,
                 probe: None,
             },
@@ -6026,8 +6034,10 @@ version: 5412 (deadbeef)\n";
             RuntimeEntry, RuntimeSource, RuntimeSourceInput, RuntimeStore, UpdateRuntimeInput,
         };
         use crate::sources::{
-            asset_matches_custom_zip, compare_release_status, release_views, resolve_source,
-            GhAsset, GhRelease,
+            acquire_update_check, asset_matches_custom_zip, compare_release_status,
+            fetch_latest_release_with_loader, normalize_update_channel, release_matches_channel,
+            release_view, release_views, resolve_source, update_channel_for_release, GhAsset,
+            GhRelease,
         };
 
         assert_eq!(
@@ -6104,6 +6114,58 @@ version: 5412 (deadbeef)\n";
         );
         assert_eq!(
             compare_release_status("", "5100", "b5120"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("b12900", "", "v0.2.17"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("v0.2.17", "", "b12900"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("b999", "", "v1.0.0"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0", "", "b999"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("b12900", "", "b12800"),
+            ("older_than_current", false)
+        );
+        assert_eq!(
+            compare_release_status("v0.2.17", "", "v0.2.18"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0-rc1", "", "v1.0.0"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0", "", "v1.0.0-rc1"),
+            ("older_than_current", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0-1", "", "v1.0.0"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0-foo", "", "v1.0.0"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0-1", "", "v1.0.0-2"),
+            ("update_available", false)
+        );
+        assert_eq!(
+            compare_release_status("v01.0.0", "", "v1.0.0"),
+            ("unknown_current", false)
+        );
+        assert_eq!(
+            compare_release_status("v1.0.0-01", "", "v1.0.0-1"),
             ("unknown_current", false)
         );
         assert_eq!(
@@ -6136,7 +6198,87 @@ version: 5412 (deadbeef)\n";
                     "https://github.com/custom/fork/releases/download/v1.0/source.tar.gz".into(),
             }],
         };
+        assert_eq!(normalize_update_channel("stable").unwrap(), "stable");
+        assert_eq!(
+            normalize_update_channel("prerelease").unwrap(),
+            "prerelease"
+        );
+        assert_eq!(normalize_update_channel("preview").unwrap(), "prerelease");
+        assert!(normalize_update_channel("unknown").is_err());
+
+        let mut preview_release = no_asset_release.clone();
+        preview_release.tag_name = "b12900".into();
+        preview_release.prerelease = true;
+        assert!(release_matches_channel(&no_asset_release, "stable"));
+        assert!(!release_matches_channel(&preview_release, "stable"));
+        assert!(release_matches_channel(&preview_release, "prerelease"));
+        assert!(!release_matches_channel(&no_asset_release, "prerelease"));
+        let mut draft_release = no_asset_release.clone();
+        draft_release.draft = true;
+        assert!(!release_matches_channel(&draft_release, "stable"));
+        let mut draft_preview = preview_release.clone();
+        draft_preview.draft = true;
+        assert!(!release_matches_channel(&draft_preview, "prerelease"));
+
+        let make_release = |tag: &str, prerelease: bool| GhRelease {
+            tag_name: tag.into(),
+            name: Some(tag.into()),
+            draft: false,
+            prerelease,
+            published_at: None,
+            assets: Vec::new(),
+        };
+        let stable_page: Vec<GhRelease> = (0..100)
+            .map(|index| make_release(&format!("v1.0.{index}"), false))
+            .collect();
+        let preview = make_release("b12900", true);
+        let mut page_calls = 0usize;
+        let found = fetch_latest_release_with_loader(
+            &builtin,
+            "prerelease",
+            |_, page, _| {
+                page_calls += 1;
+                if page == 1 {
+                    Ok(stable_page.clone())
+                } else {
+                    Ok(vec![preview.clone()])
+                }
+            },
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(page_calls, 2);
+        assert_eq!(found.expect("preview release").tag_name, "b12900");
+
+        let no_asset = make_release("v2.0.0", false);
+        let found_no_asset = fetch_latest_release_with_loader(
+            &builtin,
+            "stable",
+            |_, _, _| Ok(vec![no_asset.clone()]),
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(found_no_asset.expect("channel release").tag_name, "v2.0.0");
+
+        assert!(fetch_latest_release_with_loader(
+            &builtin,
+            "prerelease",
+            |_, _, _| Ok(vec![preview.clone()]),
+            std::time::Instant::now(),
+        )
+        .is_err());
+
+        let exact_release = release_view(&builtin, no_asset_release.clone(), &[]);
+        assert!(exact_release.assets.is_empty());
+        assert_eq!(exact_release.tag, "v1.0");
         assert!(release_views(&builtin, vec![no_asset_release.clone()], &[]).is_empty());
+        assert_eq!(update_channel_for_release(true), "prerelease");
+        assert_eq!(update_channel_for_release(false), "stable");
+
+        let check_guard = acquire_update_check("Review/In-Flight-Test").unwrap();
+        assert!(acquire_update_check("review/in-flight-test").is_err());
+        drop(check_guard);
+        assert!(acquire_update_check("review/in-flight-test").is_ok());
         let custom_views = release_views(&custom, vec![no_asset_release], &[]);
         assert_eq!(custom_views.len(), 1);
         assert!(custom_views[0].assets.is_empty());
@@ -6159,6 +6301,7 @@ version: 5412 (deadbeef)\n";
             version_line: String::new(),
             commit: String::new(),
             backend: String::new(),
+            update_channel: "stable".into(),
             source: None,
             added_at: 1,
         });
@@ -6172,6 +6315,7 @@ version: 5412 (deadbeef)\n";
                 root: dir.to_string_lossy().into_owned(),
                 exe: "llama-server.exe".into(),
                 backend: "CUDA".into(),
+                update_channel: "prerelease".into(),
                 source: Some(RuntimeSourceInput {
                     repo: "https://github.com/custom/fork".into(),
                     tag: "v1.0.0".into(),
@@ -6189,6 +6333,7 @@ version: 5412 (deadbeef)\n";
         )
         .unwrap();
         assert_eq!(updated.build, "4200");
+        assert_eq!(updated.update_channel, "prerelease");
         assert_eq!(updated.source.as_ref().unwrap().repo, "custom/fork");
         assert_eq!(updated.source.as_ref().unwrap().tag, "v1.0.0");
 
@@ -6202,6 +6347,7 @@ version: 5412 (deadbeef)\n";
                 root: dir.to_string_lossy().into_owned(),
                 exe: "llama-server.exe".into(),
                 backend: "CUDA".into(),
+                update_channel: "stable".into(),
                 source: None,
                 probe: None,
             },
@@ -6211,6 +6357,7 @@ version: 5412 (deadbeef)\n";
         )
         .unwrap();
         assert!(cleared_entry.source.is_none());
+        assert_eq!(cleared_entry.update_channel, "stable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

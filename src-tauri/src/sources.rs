@@ -13,6 +13,7 @@ use crate::runtimes::{
     RUNTIME_STORE_LOCK,
 };
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering as VersionOrdering;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -28,6 +29,11 @@ const USER_AGENT: &str = "oh-my-llama";
 const PROGRESS_EVENT: &str = "runtime-install://progress";
 const MAX_RELEASES: usize = 6;
 const FETCH_PER_PAGE: usize = 15;
+const UPDATE_FETCH_PER_PAGE: usize = 100;
+const UPDATE_CHECK_MAX_PAGES: usize = 10;
+const UPDATE_CHECK_DEADLINE: Duration = Duration::from_secs(90);
+const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+const GH_CLI_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_TTL: Duration = Duration::from_secs(600);
 
 pub(crate) const GITHUB_AUTH_NONE: &str = "none";
@@ -52,11 +58,37 @@ static GH_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// 防止快速反复切换版本页时并发触发多次自动读取。
 static GH_AUTO_AUTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// 同一仓库同时只允许一个更新检查，避免前端超时重试累积后台分页任务。
+static UPDATE_CHECK_IN_FLIGHT: LazyLock<Mutex<HashMap<String, ()>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// 当前安装的取消旗标。同一时间只允许一个安装，并发请求会被明确拒绝。
 static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 /// 本机 GPU 推荐后端与摘要（进程期内硬件不变，探测一次即可）。
 static HARDWARE_INFO: LazyLock<(Vec<String>, String)> = LazyLock::new(detect_gpu_hardware);
+
+pub(crate) struct UpdateCheckGuard(String);
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = UPDATE_CHECK_IN_FLIGHT.lock() {
+            guard.remove(&self.0);
+        }
+    }
+}
+
+pub(crate) fn acquire_update_check(repo: &str) -> Result<UpdateCheckGuard, String> {
+    let key = cache_key(repo);
+    let mut guard = UPDATE_CHECK_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.contains_key(&key) {
+        return Err("该仓库正在检查更新，请稍后重试。".to_string());
+    }
+    guard.insert(key.clone(), ());
+    Ok(UpdateCheckGuard(key))
+}
 
 struct InstallSlotGuard;
 
@@ -197,6 +229,7 @@ pub(crate) fn resolve_source(
 pub struct RuntimeUpdateCheck {
     pub runtime_id: String,
     pub repo: String,
+    pub channel: String,
     pub current_tag: String,
     pub current_build: String,
     pub latest_tag: String,
@@ -204,7 +237,7 @@ pub struct RuntimeUpdateCheck {
     pub published_at: String,
     pub prerelease: bool,
     pub release_url: String,
-    /// "up_to_date" | "update_available" | "unknown_current" | "no_releases"
+    /// "up_to_date" | "update_available" | "older_than_current" | "unknown_current" | "no_releases"
     pub status: String,
     pub matched_by_build: bool,
     pub has_compatible_assets: bool,
@@ -529,10 +562,15 @@ pub fn list_runtime_sources() -> Result<RuntimeSourcesView, String> {
 pub async fn list_source_releases(
     source_id: Option<String>,
     repo: Option<String>,
+    tag: Option<String>,
 ) -> Result<Vec<ReleaseView>, String> {
     let resolved = resolve_source(source_id.as_deref(), repo.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         let (recommended_backends, _) = &*HARDWARE_INFO;
+        if let Some(tag) = tag.as_deref().map(str::trim).filter(|tag| !tag.is_empty()) {
+            let release = fetch_release(&resolved.repo, tag)?;
+            return Ok(vec![release_view(&resolved, release, recommended_backends)]);
+        }
         if let Some(releases) = cache_read(&resolved.repo) {
             return Ok::<_, String>(release_views(&resolved, releases, recommended_backends));
         }
@@ -589,27 +627,190 @@ fn normalize_tag_token(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn parse_build_version(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let digits = lower.strip_prefix('b').unwrap_or(&lower);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SemPrereleaseIdentifier<'a> {
+    Numeric(u64),
+    Text(&'a str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SemVersion<'a> {
+    core: Vec<u64>,
+    prerelease: Vec<SemPrereleaseIdentifier<'a>>,
+}
+
+fn parse_numeric_identifier(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn parse_semver(raw: &str) -> Option<SemVersion<'_>> {
+    let trimmed = raw.trim();
+    let without_prefix = if trimmed.len() > 1 && matches!(trimmed.as_bytes()[0], b'v' | b'V') {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    let without_build = without_prefix.split('+').next()?;
+    let (core_raw, prerelease_raw) = match without_build.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (without_build, None),
+    };
+    let core = core_raw
+        .split('.')
+        .map(parse_numeric_identifier)
+        .collect::<Option<Vec<_>>>()?;
+    if core.is_empty() || core.len() > 3 {
+        return None;
+    }
+    let prerelease = match prerelease_raw {
+        Some(raw) => raw
+            .split('.')
+            .map(|identifier| {
+                if identifier.is_empty() {
+                    return None;
+                }
+                if identifier.bytes().all(|byte| byte.is_ascii_digit()) {
+                    parse_numeric_identifier(identifier).map(SemPrereleaseIdentifier::Numeric)
+                } else if identifier
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                {
+                    Some(SemPrereleaseIdentifier::Text(identifier))
+                } else {
+                    None
+                }
+            })
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    Some(SemVersion { core, prerelease })
+}
+
+fn compare_semver(left: &SemVersion<'_>, right: &SemVersion<'_>) -> VersionOrdering {
+    let core_length = left.core.len().max(right.core.len());
+    for index in 0..core_length {
+        let left_part = left.core.get(index).copied().unwrap_or(0);
+        let right_part = right.core.get(index).copied().unwrap_or(0);
+        let ordering = left_part.cmp(&right_part);
+        if ordering != VersionOrdering::Equal {
+            return ordering;
+        }
+    }
+    match (left.prerelease.is_empty(), right.prerelease.is_empty()) {
+        (true, false) => VersionOrdering::Greater,
+        (false, true) => VersionOrdering::Less,
+        (true, true) => VersionOrdering::Equal,
+        (false, false) => {
+            for (left_id, right_id) in left.prerelease.iter().zip(&right.prerelease) {
+                let ordering = match (left_id, right_id) {
+                    (
+                        SemPrereleaseIdentifier::Numeric(left),
+                        SemPrereleaseIdentifier::Numeric(right),
+                    ) => left.cmp(right),
+                    (SemPrereleaseIdentifier::Numeric(_), SemPrereleaseIdentifier::Text(_)) => {
+                        VersionOrdering::Less
+                    }
+                    (SemPrereleaseIdentifier::Text(_), SemPrereleaseIdentifier::Numeric(_)) => {
+                        VersionOrdering::Greater
+                    }
+                    (SemPrereleaseIdentifier::Text(left), SemPrereleaseIdentifier::Text(right)) => {
+                        left.cmp(right)
+                    }
+                };
+                if ordering != VersionOrdering::Equal {
+                    return ordering;
+                }
+            }
+            left.prerelease.len().cmp(&right.prerelease.len())
+        }
+    }
+}
+
+fn compare_version_strings(left: &str, right: &str) -> Option<VersionOrdering> {
+    match (parse_build_version(left), parse_build_version(right)) {
+        (Some(left), Some(right)) => Some(left.cmp(&right)),
+        (Some(_), None) | (None, Some(_)) => None,
+        (None, None) => {
+            let left = parse_semver(left)?;
+            let right = parse_semver(right)?;
+            Some(compare_semver(&left, &right))
+        }
+    }
+}
+
 pub(crate) fn compare_release_status(
     current_tag: &str,
     current_build: &str,
     latest_tag: &str,
 ) -> (&'static str, bool) {
     let clean_tag = current_tag.trim();
+    let clean_latest = latest_tag.trim();
     if !clean_tag.is_empty() {
-        if clean_tag.eq_ignore_ascii_case(latest_tag.trim()) {
+        if clean_tag.eq_ignore_ascii_case(clean_latest) {
             return ("up_to_date", false);
         }
-        return ("update_available", false);
+        return match compare_version_strings(clean_tag, clean_latest) {
+            Some(VersionOrdering::Greater) => ("older_than_current", false),
+            Some(VersionOrdering::Less) => ("update_available", false),
+            Some(VersionOrdering::Equal) => ("up_to_date", false),
+            None => ("unknown_current", false),
+        };
     }
     let clean_build = current_build.trim();
     if !clean_build.is_empty() {
         let norm_build = normalize_tag_token(clean_build);
-        let norm_latest = normalize_tag_token(latest_tag);
+        let norm_latest = normalize_tag_token(clean_latest);
         if !norm_build.is_empty() && norm_build == norm_latest {
             return ("up_to_date", true);
         }
+        return match compare_version_strings(clean_build, clean_latest) {
+            Some(VersionOrdering::Greater) => ("older_than_current", false),
+            Some(VersionOrdering::Less) => ("update_available", false),
+            Some(VersionOrdering::Equal) => ("up_to_date", true),
+            None => ("unknown_current", false),
+        };
     }
     ("unknown_current", false)
+}
+
+pub(crate) fn normalize_update_channel(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok("stable"),
+        "prerelease" | "preview" => Ok("prerelease"),
+        _ => Err("更新通道无效，请选择正式版或预览版。".to_string()),
+    }
+}
+
+pub(crate) fn release_matches_channel(release: &GhRelease, channel: &str) -> bool {
+    !release.draft
+        && match channel {
+            "prerelease" => release.prerelease,
+            _ => !release.prerelease,
+        }
+}
+
+pub(crate) fn update_channel_for_release(prerelease: bool) -> String {
+    if prerelease {
+        "prerelease".to_string()
+    } else {
+        crate::runtimes::default_update_channel()
+    }
 }
 
 #[tauri::command]
@@ -617,7 +818,7 @@ pub async fn check_runtime_update(id: String) -> Result<RuntimeUpdateCheck, Stri
     tauri::async_runtime::spawn_blocking(move || {
         let app_data = crate::resolve_app_data()?;
         let path = store_path(&app_data);
-        let (repo, current_tag, current_build) = {
+        let (repo, current_tag, current_build, update_channel) = {
             let _guard = RUNTIME_STORE_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -637,26 +838,20 @@ pub async fn check_runtime_update(id: String) -> Result<RuntimeUpdateCheck, Stri
                 repo,
                 source.tag.trim().to_string(),
                 entry.build.trim().to_string(),
+                entry.update_channel.clone(),
             )
         };
+        let channel = normalize_update_channel(&update_channel)?;
 
         let resolved = resolve_source(None, Some(&repo))?;
-        let releases = fetch_releases(&resolved.repo)?;
-        cache_write(&resolved.repo, &releases);
-
-        let latest = if resolved.is_builtin {
-            releases
-                .iter()
-                .find(|r| !r.draft && !filtered_release_assets(&resolved, r).is_empty())
-                .cloned()
-        } else {
-            releases.iter().find(|r| !r.draft).cloned()
-        };
+        let _update_check_guard = acquire_update_check(&resolved.repo)?;
+        let latest = fetch_latest_release_for_channel(&resolved, channel)?;
 
         let Some(latest) = latest else {
             return Ok(RuntimeUpdateCheck {
                 runtime_id: id,
                 repo: resolved.repo,
+                channel: channel.to_string(),
                 current_tag,
                 current_build,
                 latest_tag: String::new(),
@@ -682,6 +877,7 @@ pub async fn check_runtime_update(id: String) -> Result<RuntimeUpdateCheck, Stri
         Ok(RuntimeUpdateCheck {
             runtime_id: id,
             repo: resolved.repo,
+            channel: channel.to_string(),
             current_tag,
             current_build,
             latest_tag: latest.tag_name,
@@ -774,11 +970,15 @@ fn with_async_proxy(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBu
 }
 
 fn api_client() -> Result<reqwest::blocking::Client, String> {
+    api_client_with_timeout(API_REQUEST_TIMEOUT)
+}
+
+fn api_client_with_timeout(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
     ensure_tls_provider();
     with_proxy(reqwest::blocking::Client::builder())?
         .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
+        .connect_timeout(timeout.min(Duration::from_secs(15)))
+        .timeout(timeout)
         .build()
         .map_err(|err| format!("初始化网络客户端失败：{err}"))
 }
@@ -891,8 +1091,8 @@ fn cached_gh_token() -> Option<String> {
     guard.as_ref().filter(|token| !token.is_empty()).cloned()
 }
 
-/// 仅在用户显式授权 `gh_cli` 模式或点击「授权读取」时调用，绝不静默探测凭据。
-fn read_gh_cli_token_raw() -> Result<String, String> {
+/// 仅在用户显式授权或已开启永久授权时调用，绝不静默探测凭据。
+fn read_gh_cli_token_raw_with_timeout(timeout: Duration) -> Result<String, String> {
     let mut cmd = Command::new("gh");
     cmd.args(["auth", "token", "--hostname", "github.com"])
         .stdin(Stdio::null())
@@ -904,13 +1104,36 @@ fn read_gh_cli_token_raw() -> Result<String, String> {
         // CREATE_NO_WINDOW：桌面端调用 gh 不应闪黑框。
         cmd.creation_flags(0x0800_0000);
     }
-    let output = cmd.output().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             "未检测到 gh CLI，请先安装 GitHub CLI（gh），或改用手动输入 GitHub Token。".to_string()
         } else {
             format!("调用 gh CLI 失败：{err}")
         }
     })?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("调用 gh CLI 超时，请检查本机 gh 是否可用。".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(20).min(timeout.saturating_sub(elapsed)));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("调用 gh CLI 失败：{err}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("读取 gh CLI 输出失败：{err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.is_empty() {
@@ -939,7 +1162,14 @@ fn read_gh_cli_token_raw() -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn get_cached_or_read_gh_token(force_refresh: bool) -> Result<String, String> {
+fn read_gh_cli_token_raw() -> Result<String, String> {
+    read_gh_cli_token_raw_with_timeout(GH_CLI_TIMEOUT)
+}
+
+fn get_cached_or_read_gh_token_with_deadline(
+    force_refresh: bool,
+    deadline: Option<Instant>,
+) -> Result<String, String> {
     if !force_refresh {
         if let Ok(guard) = GH_CLI_TOKEN_CACHE.lock() {
             if let Some(cached) = guard.as_ref().filter(|t| !t.is_empty()) {
@@ -947,8 +1177,12 @@ fn get_cached_or_read_gh_token(force_refresh: bool) -> Result<String, String> {
             }
         }
     }
+    let timeout = match deadline {
+        Some(deadline) => remaining_request_timeout(deadline)?.min(GH_CLI_TIMEOUT),
+        None => GH_CLI_TIMEOUT,
+    };
     let epoch = GH_CACHE_EPOCH.load(Ordering::SeqCst);
-    let token = read_gh_cli_token_raw()?;
+    let token = read_gh_cli_token_raw_with_timeout(timeout)?;
     cache_gh_token(&token, Some(epoch));
     Ok(token)
 }
@@ -956,10 +1190,17 @@ fn get_cached_or_read_gh_token(force_refresh: bool) -> Result<String, String> {
 pub(crate) fn resolve_auth_from_settings(
     settings: &crate::AppSettings,
 ) -> Result<(GithubAuthMode, Option<String>), String> {
+    resolve_auth_from_settings_with_deadline(settings, None)
+}
+
+fn resolve_auth_from_settings_with_deadline(
+    settings: &crate::AppSettings,
+    deadline: Option<Instant>,
+) -> Result<(GithubAuthMode, Option<String>), String> {
     match GithubAuthMode::parse(&settings.github_auth_mode) {
         GithubAuthMode::None => Ok((GithubAuthMode::None, None)),
         GithubAuthMode::GhCli => {
-            let token = get_cached_or_read_gh_token(false)?;
+            let token = get_cached_or_read_gh_token_with_deadline(false, deadline)?;
             Ok((GithubAuthMode::GhCli, Some(token)))
         }
         GithubAuthMode::Token => {
@@ -973,12 +1214,14 @@ pub(crate) fn resolve_auth_from_settings(
     }
 }
 
-fn resolve_current_github_auth() -> Result<(GithubAuthMode, Option<String>), String> {
+fn resolve_current_github_auth_with_deadline(
+    deadline: Option<Instant>,
+) -> Result<(GithubAuthMode, Option<String>), String> {
     let Ok(app_data) = crate::resolve_app_data() else {
         return Ok((GithubAuthMode::None, None));
     };
     let settings = crate::load_settings(&app_data);
-    resolve_auth_from_settings(&settings)
+    resolve_auth_from_settings_with_deadline(&settings, deadline)
 }
 
 fn send_github_get(
@@ -986,9 +1229,19 @@ fn send_github_get(
     url: &str,
     token: Option<&str>,
 ) -> Result<reqwest::blocking::Response, String> {
+    send_github_get_with_timeout(client, url, token, API_REQUEST_TIMEOUT)
+}
+
+fn send_github_get_with_timeout(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::blocking::Response, String> {
     let mut req = client
         .get(url)
-        .header("Accept", "application/vnd.github+json");
+        .header("Accept", "application/vnd.github+json")
+        .timeout(timeout);
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
     }
@@ -1016,13 +1269,32 @@ fn github_get_authed(
     mode: GithubAuthMode,
     token: Option<&str>,
 ) -> Result<reqwest::blocking::Response, String> {
-    let mut response = send_github_get(client, url, token)?;
+    github_get_authed_with_deadline(
+        client,
+        url,
+        mode,
+        token,
+        Instant::now() + API_REQUEST_TIMEOUT,
+    )
+}
+
+fn github_get_authed_with_deadline(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    mode: GithubAuthMode,
+    token: Option<&str>,
+    deadline: Instant,
+) -> Result<reqwest::blocking::Response, String> {
+    let timeout = remaining_request_timeout(deadline)?;
+    let mut response = send_github_get_with_timeout(client, url, token, timeout)?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         if mode == GithubAuthMode::GhCli {
             clear_gh_token_cache();
-            if let Ok(refreshed) = get_cached_or_read_gh_token(true) {
+            if let Ok(refreshed) = get_cached_or_read_gh_token_with_deadline(true, Some(deadline)) {
                 if token != Some(refreshed.as_str()) {
-                    response = send_github_get(client, url, Some(&refreshed))?;
+                    let timeout = remaining_request_timeout(deadline)?;
+                    response =
+                        send_github_get_with_timeout(client, url, Some(&refreshed), timeout)?;
                 }
             }
         }
@@ -1272,10 +1544,14 @@ pub async fn check_github_auth() -> Result<GithubAuthCheckResult, String> {
     .map_err(|err| format!("检查 GitHub 配额失败：{err}"))?
 }
 
-fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let client = api_client()?;
-    let (mode, token) = resolve_current_github_auth()?;
-    let response = github_get_authed(&client, url, mode, token.as_deref())?;
+fn get_json_optional_with_deadline<T: serde::de::DeserializeOwned>(
+    url: &str,
+    deadline: Instant,
+) -> Result<Option<T>, String> {
+    let (mode, token) = resolve_current_github_auth_with_deadline(Some(deadline))?;
+    let timeout = remaining_request_timeout(deadline)?;
+    let client = api_client_with_timeout(timeout)?;
+    let response = github_get_authed_with_deadline(&client, url, mode, token.as_deref(), deadline)?;
     let status = response.status();
 
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -1284,9 +1560,7 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
         return Err(format_rate_limit_error(mode, status, remaining_zero));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(
-            "未找到对应的 GitHub 仓库或发布信息（404），请检查仓库名称是否正确。".to_string(),
-        );
+        return Ok(None);
     }
     if !status.is_success() {
         return Err(format!("GitHub 返回 HTTP {status}。"));
@@ -1294,12 +1568,114 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
     let text = response
         .text()
         .map_err(|err| format!("读取 GitHub 响应失败：{err}"))?;
-    serde_json::from_str(&text).map_err(|err| format!("解析 GitHub 响应失败：{err}"))
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|err| format!("解析 GitHub 响应失败：{err}"))
+}
+
+fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    get_json_with_deadline(url, Instant::now() + API_REQUEST_TIMEOUT)
+}
+
+fn get_json_with_deadline<T: serde::de::DeserializeOwned>(
+    url: &str,
+    deadline: Instant,
+) -> Result<T, String> {
+    get_json_optional_with_deadline(url, deadline)?.ok_or_else(|| {
+        "未找到对应的 GitHub 仓库或发布信息（404），请检查仓库名称是否正确。".to_string()
+    })
+}
+
+fn remaining_request_timeout(deadline: Instant) -> Result<Duration, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("检查更新超时，请稍后重试。".to_string());
+    }
+    Ok(remaining.min(API_REQUEST_TIMEOUT))
+}
+
+fn fetch_releases_page(repo: &str, page: usize, per_page: usize) -> Result<Vec<GhRelease>, String> {
+    let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page={per_page}&page={page}");
+    get_json(&url)
+}
+
+fn fetch_releases_page_with_deadline(
+    repo: &str,
+    page: usize,
+    per_page: usize,
+    deadline: Instant,
+) -> Result<Vec<GhRelease>, String> {
+    let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page={per_page}&page={page}");
+    get_json_with_deadline(&url, deadline)
 }
 
 fn fetch_releases(repo: &str) -> Result<Vec<GhRelease>, String> {
-    let url = format!("{GITHUB_API}/repos/{repo}/releases?per_page={FETCH_PER_PAGE}");
-    get_json(&url)
+    fetch_releases_page(repo, 1, FETCH_PER_PAGE)
+}
+
+fn fetch_latest_stable_release(repo: &str, deadline: Instant) -> Result<Option<GhRelease>, String> {
+    let url = format!("{GITHUB_API}/repos/{repo}/releases/latest");
+    if let Some(release) = get_json_optional_with_deadline::<GhRelease>(&url, deadline)? {
+        return Ok(Some(release));
+    }
+    let repo_url = format!("{GITHUB_API}/repos/{repo}");
+    if get_json_optional_with_deadline::<serde_json::Value>(&repo_url, deadline)?.is_none() {
+        return Err("未找到 GitHub 仓库或无权访问，请检查仓库地址与认证配置。".to_string());
+    }
+    Ok(None)
+}
+
+fn fetch_latest_release_for_channel(
+    resolved: &ResolvedSource,
+    channel: &str,
+) -> Result<Option<GhRelease>, String> {
+    let deadline = Instant::now() + UPDATE_CHECK_DEADLINE;
+    if channel == "stable" {
+        return fetch_latest_stable_release(&resolved.repo, deadline);
+    }
+    fetch_latest_release_with_loader(
+        resolved,
+        channel,
+        |repo, page, per_page| fetch_releases_page_with_deadline(repo, page, per_page, deadline),
+        deadline,
+    )
+}
+
+pub(crate) fn fetch_latest_release_with_loader<F>(
+    resolved: &ResolvedSource,
+    channel: &str,
+    mut loader: F,
+    deadline: Instant,
+) -> Result<Option<GhRelease>, String>
+where
+    F: FnMut(&str, usize, usize) -> Result<Vec<GhRelease>, String>,
+{
+    let mut page = 1usize;
+    loop {
+        if Instant::now() >= deadline {
+            return Err("检查更新超时，请稍后重试。".to_string());
+        }
+        if page > UPDATE_CHECK_MAX_PAGES {
+            return Err("Release 页数过多，已停止检查。".to_string());
+        }
+        let releases = loader(&resolved.repo, page, UPDATE_FETCH_PER_PAGE)?;
+        if Instant::now() >= deadline {
+            return Err("检查更新超时，请稍后重试。".to_string());
+        }
+        if releases.is_empty() {
+            return Ok(None);
+        }
+        let release_count = releases.len();
+        for release in releases {
+            if release_matches_channel(&release, channel) {
+                return Ok(Some(release));
+            }
+        }
+        if release_count < UPDATE_FETCH_PER_PAGE {
+            return Ok(None);
+        }
+        page += 1;
+    }
 }
 
 fn percent_encode_segment(raw: &str) -> String {
@@ -1350,6 +1726,44 @@ pub(crate) fn filtered_release_assets<'a>(
         .collect()
 }
 
+pub(crate) fn release_view(
+    resolved: &ResolvedSource,
+    release: GhRelease,
+    recommended_backends: &[String],
+) -> ReleaseView {
+    let matched = filtered_release_assets(resolved, &release);
+    let mut assets: Vec<AssetView> = matched
+        .into_iter()
+        .map(|asset| {
+            let extra_size = find_cudart_asset(&release, asset)
+                .map(|extra| extra.size)
+                .unwrap_or(0);
+            AssetView {
+                name: asset.name.clone(),
+                label: asset_label(&asset.name),
+                size: asset.size,
+                extra_size,
+                url: asset.browser_download_url.clone(),
+                backend: asset_backend(&asset.name),
+                recommended: is_recommended_asset(&asset.name, recommended_backends),
+            }
+        })
+        .collect();
+    assets.sort_by(|a, b| {
+        b.recommended
+            .cmp(&a.recommended)
+            .then_with(|| asset_rank(&a.name).cmp(&asset_rank(&b.name)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    ReleaseView {
+        tag: release.tag_name,
+        name: release.name.unwrap_or_default(),
+        published_at: release.published_at.unwrap_or_default(),
+        prerelease: release.prerelease,
+        assets,
+    }
+}
+
 pub(crate) fn release_views(
     resolved: &ResolvedSource,
     releases: Vec<GhRelease>,
@@ -1360,40 +1774,11 @@ pub(crate) fn release_views(
         if release.draft {
             continue;
         }
-        let matched = filtered_release_assets(resolved, &release);
-        let mut assets: Vec<AssetView> = matched
-            .into_iter()
-            .map(|asset| {
-                let extra_size = find_cudart_asset(&release, asset)
-                    .map(|extra| extra.size)
-                    .unwrap_or(0);
-                AssetView {
-                    name: asset.name.clone(),
-                    label: asset_label(&asset.name),
-                    size: asset.size,
-                    extra_size,
-                    url: asset.browser_download_url.clone(),
-                    backend: asset_backend(&asset.name),
-                    recommended: is_recommended_asset(&asset.name, recommended_backends),
-                }
-            })
-            .collect();
-        if assets.is_empty() && resolved.is_builtin {
+        let view = release_view(resolved, release, recommended_backends);
+        if view.assets.is_empty() && resolved.is_builtin {
             continue;
         }
-        assets.sort_by(|a, b| {
-            b.recommended
-                .cmp(&a.recommended)
-                .then_with(|| asset_rank(&a.name).cmp(&asset_rank(&b.name)))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        views.push(ReleaseView {
-            tag: release.tag_name,
-            name: release.name.unwrap_or_default(),
-            published_at: release.published_at.unwrap_or_default(),
-            prerelease: release.prerelease,
-            assets,
-        });
+        views.push(view);
         if views.len() >= MAX_RELEASES {
             break;
         }
@@ -1936,12 +2321,8 @@ fn install_with_cancel(
     parent: &Path,
     cancel: &AtomicBool,
 ) -> Result<InstallRuntimeResult, String> {
-    let release = match cache_read(&resolved.repo)
-        .and_then(|releases| releases.into_iter().find(|release| release.tag_name == tag))
-    {
-        Some(release) => release,
-        None => fetch_release(&resolved.repo, tag)?,
-    };
+    // 安装时始终重新读取精确 tag，避免列表缓存中的 prerelease 标记过期导致通道登记错误。
+    let release = fetch_release(&resolved.repo, tag)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
     }
@@ -2141,6 +2522,7 @@ fn install_into(
             version_line: probe.version_line,
             commit: probe.commit,
             backend,
+            update_channel: update_channel_for_release(release.prerelease),
             source: Some(RuntimeSource {
                 kind: "github".to_string(),
                 repo: resolved.repo.clone(),

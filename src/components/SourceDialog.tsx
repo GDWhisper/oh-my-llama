@@ -122,6 +122,7 @@ export function SourceDialog({
   const [reload, setReload] = useState(0);
   const [sourcesReload, setSourcesReload] = useState(0);
   const preferredTagRef = useRef('');
+  const preferredRepoRef = useRef('');
 
   // 每次打开重置：来源列表、选择与进度都不跨会话保留（若传入 initialTarget 则自动定位）。
   useEffect(() => {
@@ -132,6 +133,7 @@ export function SourceDialog({
     setCustomRepoInput(initialTarget?.repo ?? '');
     setActiveCustomRepo('');
     preferredTagRef.current = initialTarget?.tag ?? '';
+    preferredRepoRef.current = normalizeRepoSlug(initialTarget?.repo ?? '');
     setReleases([]);
     setTag('');
     setAssetName('');
@@ -197,20 +199,41 @@ export function SourceDialog({
     setAssetName('');
     setError('');
     setErrorKind(null);
+    const currentRepo =
+      sourceId === 'custom'
+        ? normalizeRepoSlug(activeCustomRepo)
+        : (view?.sources.find((source) => source.id === sourceId)?.repo ?? '');
+    let preferred = preferredTagRef.current.trim();
+    const preferredRepo = preferredRepoRef.current.trim();
+    if (
+      preferred &&
+      preferredRepo &&
+      currentRepo &&
+      preferredRepo.toLowerCase() !== currentRepo.toLowerCase()
+    ) {
+      preferredTagRef.current = '';
+      preferredRepoRef.current = '';
+      preferred = '';
+    }
     const params =
       sourceId === 'custom'
-        ? { sourceId: null, repo: activeCustomRepo.trim() }
-        : { sourceId, repo: null };
+        ? { sourceId: null, repo: activeCustomRepo.trim(), tag: preferred || null }
+        : { sourceId, repo: null, tag: preferred || null };
     invoke<SourceRelease[]>('list_source_releases', params)
       .then((list) => {
         if (cancelled) return;
         setReleases(list);
-        const preferred = preferredTagRef.current;
-        preferredTagRef.current = '';
-        const picked = (preferred && list.find((item) => item.tag === preferred)) || list[0];
+        const picked = preferred ? list.find((item) => item.tag === preferred) : list[0];
         if (picked) {
+          if (preferred) {
+            preferredTagRef.current = '';
+            preferredRepoRef.current = '';
+          }
           setTag(picked.tag);
           setAssetName(pickDefaultAsset(picked.assets));
+        } else if (preferred) {
+          setError(t('source.targetReleaseNotFound', { tag: preferred }));
+          setErrorKind('releases');
         }
       })
       .catch((err) => {
@@ -225,7 +248,7 @@ export function SourceDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, sourceId, activeCustomRepo, reload]);
+  }, [open, sourceId, activeCustomRepo, view, reload, t]);
 
   // 安装进度：StrictMode 双挂载用 listenGuarded，避免残留监听。
   useEffect(() => {

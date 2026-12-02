@@ -55,6 +55,17 @@ fn default_kind() -> String {
     "fork".to_string()
 }
 
+pub(crate) fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+pub(crate) fn normalize_update_channel(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prerelease" | "preview" => "prerelease".to_string(),
+        _ => default_update_channel(),
+    }
+}
+
 fn default_schema() -> u32 {
     SCHEMA
 }
@@ -99,6 +110,9 @@ pub struct RuntimeEntry {
     pub commit: String,
     #[serde(default)]
     pub backend: String,
+    /// stable | prerelease：仅影响该版本的 GitHub 更新检查。
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
     #[serde(default)]
     pub source: Option<RuntimeSource>,
     #[serde(default)]
@@ -814,6 +828,7 @@ fn adopt_existing(app_data: &Path, store: &mut RuntimeStore) {
             version_line: String::new(),
             commit: String::new(),
             backend,
+            update_channel: default_update_channel(),
             source: None,
             added_at: chrono::Utc::now().timestamp(),
         });
@@ -1018,6 +1033,8 @@ pub struct AddRuntimeInput {
     #[serde(default)]
     pub backend: String,
     #[serde(default)]
+    pub update_channel: String,
+    #[serde(default)]
     pub source: Option<RuntimeSourceInput>,
 }
 
@@ -1034,6 +1051,8 @@ pub struct UpdateRuntimeInput {
     pub exe: String,
     #[serde(default)]
     pub backend: String,
+    #[serde(default)]
+    pub update_channel: String,
     #[serde(default)]
     pub source: Option<RuntimeSourceInput>,
     #[serde(default)]
@@ -1062,6 +1081,7 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
             version_line,
             commit,
             backend,
+            update_channel,
             source,
         } = input;
         let name = name.trim().to_string();
@@ -1110,6 +1130,7 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
             version_line: version_line.trim().to_string(),
             commit: commit.trim().to_string(),
             backend: backend.trim().to_string(),
+            update_channel: normalize_update_channel(&update_channel),
             source: resolved_source,
             added_at: chrono::Utc::now().timestamp(),
         };
@@ -1160,6 +1181,7 @@ pub(crate) fn update_runtime_in_store(
     entry.root = display_path(root_path);
     entry.exe = relative_to_root(root_path, exe_path);
     entry.backend = input.backend.trim().to_string();
+    entry.update_channel = normalize_update_channel(&input.update_channel);
     entry.source = next_source;
     let applied_probe = relocated_probe.or_else(|| {
         input.probe.as_ref().map(|p| ProbeResult {

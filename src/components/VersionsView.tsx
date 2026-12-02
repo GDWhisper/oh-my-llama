@@ -11,10 +11,18 @@ import { KindBadge } from './KindBadge';
 import { RuntimeDialog } from './RuntimeDialog';
 import { SourceDialog, type SourceDialogTarget } from './SourceDialog';
 import type { ToastTone } from './Toast';
-import type { RuntimeUpdateCheck, RuntimeView, ServerConfig, ServerStatus } from '../types';
+import type {
+  RuntimeUpdateChannel,
+  RuntimeUpdateCheck,
+  RuntimeView,
+  ServerConfig,
+  ServerStatus,
+} from '../types';
 
 type Filter = 'all' | 'official' | 'fork' | 'custom';
 type RuntimesHook = ReturnType<typeof useRuntimes>;
+
+const UPDATE_CHECK_TIMEOUT_MS = 100_000;
 
 interface Props {
   config: ServerConfig;
@@ -94,10 +102,35 @@ export function VersionsView({
   const [migrating, setMigrating] = useState(false);
 
   const [probingId, setProbingId] = useState<string | null>(null);
-  const [checkingIds, setCheckingIds] = useState<Record<string, boolean>>({});
+  const [checkingIds, setCheckingIds] = useState<Record<string, number>>({});
   const [updateChecks, setUpdateChecks] = useState<Record<string, RuntimeUpdateCheck>>({});
+  const runtimeChannelsRef = useRef<Record<string, RuntimeUpdateChannel>>(
+    Object.fromEntries(
+      runtimes.map((runtime) => [
+        runtime.id,
+        runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable',
+      ]),
+    ),
+  );
+  const updateRequestSessionRef = useRef(0);
+  const runtimeRequestEpochRef = useRef<Record<string, number>>({});
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
+
+  useEffect(() => {
+    runtimeChannelsRef.current = Object.fromEntries(
+      runtimes.map((runtime) => [
+        runtime.id,
+        runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable',
+      ]),
+    );
+  }, [runtimes]);
+
+  useEffect(() => {
+    return () => {
+      updateRequestSessionRef.current += 1;
+    };
+  }, []);
 
   const currentPath = config.llama_server_path.trim();
   const currentKey = pathKey(currentPath);
@@ -200,6 +233,17 @@ export function VersionsView({
     return () => window.removeEventListener('keydown', onKey);
   }, [removeTarget, removing]);
 
+  const invalidateRuntimeRequest = (runtimeId: string) => {
+    runtimeRequestEpochRef.current[runtimeId] =
+      (runtimeRequestEpochRef.current[runtimeId] ?? 0) + 1;
+    setCheckingIds((prev) => {
+      if (prev[runtimeId] === undefined) return prev;
+      const next = { ...prev };
+      delete next[runtimeId];
+      return next;
+    });
+  };
+
   const handleApply = async (runtime: RuntimeView) => {
     setApplyingId(runtime.id);
     try {
@@ -210,6 +254,7 @@ export function VersionsView({
   };
 
   const handleProbe = async (runtime: RuntimeView) => {
+    invalidateRuntimeRequest(runtime.id);
     setProbingId(runtime.id);
     try {
       const result = await probe(runtime.id);
@@ -244,6 +289,7 @@ export function VersionsView({
     if (!removeTarget || removing) return;
     const target = removeTarget;
     const shouldDelete = target.managed ? deleteFiles : false;
+    invalidateRuntimeRequest(target.id);
     setRemoving(true);
     try {
       await remove(target.id, shouldDelete);
@@ -313,6 +359,13 @@ export function VersionsView({
   };
 
   const openEditDialog = (runtime: RuntimeView, focusSource = false) => {
+    invalidateRuntimeRequest(runtime.id);
+    setUpdateChecks((prev) => {
+      if (!prev[runtime.id]) return prev;
+      const next = { ...prev };
+      delete next[runtime.id];
+      return next;
+    });
     setEditingRuntime(runtime);
     setEditingFocusSource(focusSource);
     setDialogOpen(true);
@@ -328,23 +381,45 @@ export function VersionsView({
       openEditDialog(runtime, true);
       return;
     }
-    setCheckingIds((prev) => ({ ...prev, [runtime.id]: true }));
+    const requestChannel: RuntimeUpdateChannel =
+      runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable';
+    const requestSession = updateRequestSessionRef.current;
+    const requestEpoch = (runtimeRequestEpochRef.current[runtime.id] ?? 0) + 1;
+    runtimeRequestEpochRef.current[runtime.id] = requestEpoch;
+    const isCurrentRequest = () =>
+      requestSession === updateRequestSessionRef.current &&
+      requestChannel === runtimeChannelsRef.current[runtime.id] &&
+      requestEpoch === (runtimeRequestEpochRef.current[runtime.id] ?? 0);
+    setCheckingIds((prev) => ({ ...prev, [runtime.id]: requestEpoch }));
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     try {
-      const res = await checkUpdate(runtime.id);
+      const timeout = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(
+          () => reject(new Error(t('versions.updateCheckTimeout'))),
+          UPDATE_CHECK_TIMEOUT_MS,
+        );
+      });
+      const res = await Promise.race([checkUpdate(runtime.id), timeout]);
+      if (!isCurrentRequest() || res.runtime_id !== runtime.id || res.channel !== requestChannel)
+        return;
       setUpdateChecks((prev) => ({ ...prev, [runtime.id]: res }));
       if (res.status === 'up_to_date') {
         showToast(t('versions.upToDate', { tag: res.latest_tag }), 'success');
       } else if (res.status === 'update_available') {
         showToast(t('versions.updateAvailable', { tag: res.latest_tag }), 'info');
+      } else if (res.status === 'older_than_current') {
+        showToast(t('versions.olderThanCurrent', { tag: res.latest_tag }), 'info');
       } else if (res.status === 'unknown_current') {
         showToast(t('versions.updateUnknownCurrent', { tag: res.latest_tag }), 'info');
       } else {
         showToast(t('versions.updateNoReleases'), 'info');
       }
     } catch (err) {
-      showToast(String(err), 'error');
+      if (isCurrentRequest()) showToast(String(err), 'error');
     } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
       setCheckingIds((prev) => {
+        if (prev[runtime.id] !== requestEpoch) return prev;
         const next = { ...prev };
         delete next[runtime.id];
         return next;
@@ -379,6 +454,7 @@ export function VersionsView({
         versionLine: probed?.version_line ?? '',
         commit: probed?.commit ?? '',
         backend: detected?.backend ?? '',
+        updateChannel: 'stable',
       });
       showToast(t('versions.added'), 'success');
     } catch (err) {
@@ -579,21 +655,22 @@ export function VersionsView({
                     <span>
                       {t('versions.sourceMeta', { repo: runtime.source?.repo ?? '' })}
                       {runtime.source?.tag ? ` · ${runtime.source.tag}` : ''}
+                      {' · '}
+                      {runtime.update_channel === 'prerelease'
+                        ? t('versions.channelPrerelease')
+                        : t('versions.channelStable')}
                     </span>
                     {updateInfo?.status === 'up_to_date' && (
                       <span className="runtime-update-ok">
                         {t('versions.upToDateShort', { tag: updateInfo.latest_tag })}
                       </span>
                     )}
-                    {(updateInfo?.status === 'update_available' ||
-                      updateInfo?.status === 'unknown_current') && (
+                    {updateInfo?.status === 'update_available' && (
                       <>
                         <span className="runtime-update-new">
-                          {updateInfo.status === 'update_available'
-                            ? t('versions.updateAvailable', { tag: updateInfo.latest_tag })
-                            : t('versions.updateUnknownCurrent', { tag: updateInfo.latest_tag })}
+                          {t('versions.updateAvailable', { tag: updateInfo.latest_tag })}
                         </span>
-                        {updateInfo.has_compatible_assets && (
+                        {updateInfo.has_compatible_assets ? (
                           <button
                             type="button"
                             className="source-link"
@@ -606,7 +683,43 @@ export function VersionsView({
                           >
                             {t('versions.downloadNew')}
                           </button>
+                        ) : (
+                          <span className="runtime-update-old">
+                            {t('versions.noCompatibleAssets')}
+                          </span>
                         )}
+                        {updateInfo.release_url && (
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() => void openUrl(updateInfo.release_url).catch(() => {})}
+                          >
+                            {t('versions.viewRelease')}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {updateInfo?.status === 'unknown_current' && (
+                      <>
+                        <span className="runtime-update-old">
+                          {t('versions.updateUnknownCurrent', { tag: updateInfo.latest_tag })}
+                        </span>
+                        {updateInfo.release_url && (
+                          <button
+                            type="button"
+                            className="source-link"
+                            onClick={() => void openUrl(updateInfo.release_url).catch(() => {})}
+                          >
+                            {t('versions.viewRelease')}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {updateInfo?.status === 'older_than_current' && (
+                      <>
+                        <span className="runtime-update-old">
+                          {t('versions.olderThanCurrent', { tag: updateInfo.latest_tag })}
+                        </span>
                         {updateInfo.release_url && (
                           <button
                             type="button"
