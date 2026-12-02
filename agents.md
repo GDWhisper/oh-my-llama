@@ -68,6 +68,7 @@ powershell scripts/dev-server.ps1 -Action start|stop|restart              # 管�
 
 - 提交信息用 Conventional Commits：type 取 `feat` / `fix` / `chore` / `perf` / `docs`（最近 30 条提交实测仅此五种），冒号后中文摘要；发布提交固定 `chore(release): vX.Y.Z …`。
 - 改动本文件或 `AGENTS/` 下文档的提交统一用 `docs(agents):` 前缀，便于检索与 review。
+- **复核后先行提交**：一批改动经独立复核子代理审计 `git diff`、发现的问题已修复且门禁复跑通过后，应先行单独提交，不要攒到整个任务收尾，也不要与后续未复核改动混在同一次提交；提交范围与复核范围不一致、或复核问题未闭环就提交，均属违规。
 - 合并策略：dev→main 用本地分支 `dev`（`git -c gc.auto=0 merge --no-ff dev`）在 main 工作树（`F:\llama_run\tauri-launcher`）执行；本目录是 dev 工作树，不能 `git checkout main`；改动先落 dev，勿直提交 main。
 - git 命令一律带 `-c gc.auto=0`：回合结束回收后台子进程会把 `gc --auto` 杀在半途、写残对象库；症状与补救见 `AGENTS/git-safety.md`。
 - `origin/*` 引用陈旧：fetch / push / update-ref 报成功但 `origin/*` 不变，`git status` 的 `ahead N` 不可信；合并只用本地 `dev`，核对远端用 `git -c gc.auto=0 ls-remote origin refs/heads/dev refs/heads/main`。细节见 `AGENTS/git-safety.md`。
