@@ -1159,11 +1159,19 @@ pub async fn install_runtime(
     joined.map_err(|err| format!("安装失败：{err}"))?
 }
 
+/// 自动选包的结果：身份线索能唯一确定时直接给出安装包；
+/// 线索模糊（如只登记了笼统的「CUDA」、没有版本号）时列出候选交给用户选择，
+/// 绝不静默落到硬件推荐——那会把 CUDA 13 悄悄换成列表里排前面的 12.4。
+pub(crate) enum UpdateAssetSelection<'a> {
+    Exact(&'a GhAsset),
+    NeedsChoice(Vec<&'a GhAsset>),
+}
+
 pub(crate) fn select_update_asset<'a>(
     current: &RuntimeEntry,
     resolved: &ResolvedSource,
     release: &'a GhRelease,
-) -> Result<&'a GhAsset, String> {
+) -> Result<UpdateAssetSelection<'a>, String> {
     let assets = filtered_release_assets(resolved, release);
     let current_name = current
         .source
@@ -1193,46 +1201,179 @@ pub(crate) fn select_update_asset<'a>(
             .iter()
             .find(|asset| !current_name.is_empty() && asset.name == current_name)
         {
-            return Ok(exact);
+            return Ok(UpdateAssetSelection::Exact(exact));
         }
         if !current_label.is_empty() {
             return assets
                 .iter()
                 .find(|asset| asset_label(&asset.name) == current_label)
                 .copied()
+                .map(UpdateAssetSelection::Exact)
                 .ok_or_else(|| {
                     format!("未找到与当前版本标签匹配的安装包（label: {current_label}）。")
                 });
         }
         if !current_backend.is_empty() {
             let matches: Vec<&GhAsset> = assets
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|asset| asset_backend(&asset.name) == current_backend)
                 .collect();
-            if matches.is_empty() {
-                return Err(format!(
-                    "未找到与当前版本匹配的安装包（backend: {current_backend}）。"
-                ));
+            if !matches.is_empty() {
+                let labels: HashSet<String> = matches
+                    .iter()
+                    .map(|asset| asset_label(&asset.name))
+                    .collect();
+                if labels.len() > 1 {
+                    return Err(format!(
+                        "当前版本缺少指令集标签，无法在多个安装包中安全选择（backend: {current_backend}）。"
+                    ));
+                }
+                return Ok(UpdateAssetSelection::Exact(matches[0]));
             }
-            let labels: HashSet<String> = matches
+            // 后端只有大类（如手动登记的「CUDA」）：精确匹配不上任何带版本号的包。
+            // 同大类的候选交给用户选，绝不静默挑一个；一个大类都没有才报错。
+            let family = backend_family(&current_backend);
+            let candidates: Vec<&GhAsset> = assets
                 .iter()
-                .map(|asset| asset_label(&asset.name))
+                .copied()
+                .filter(|asset| {
+                    let backend = asset_backend(&asset.name);
+                    !backend.is_empty() && backend_family(&backend) == family
+                })
                 .collect();
-            if labels.len() > 1 {
-                return Err(format!(
-                    "当前版本缺少指令集标签，无法在多个安装包中安全选择（backend: {current_backend}）。"
-                ));
+            if candidates.len() == 1 {
+                return Ok(UpdateAssetSelection::Exact(candidates[0]));
             }
-            return Ok(matches[0]);
+            if !candidates.is_empty() {
+                return Ok(UpdateAssetSelection::NeedsChoice(sort_choice_assets(
+                    candidates,
+                    &HARDWARE_INFO.0,
+                )));
+            }
+            return Err(format!(
+                "未找到与当前版本匹配的安装包（backend: {current_backend}）。"
+            ));
         }
         return Err("未找到与当前版本匹配的安装包。".to_string());
     }
 
-    assets
+    // 完全没有身份线索：唯一推荐包才自动选；多个或零个都交给用户。
+    let recommended: Vec<&GhAsset> = assets
         .iter()
-        .find(|asset| is_recommended_asset(&asset.name, &HARDWARE_INFO.0))
         .copied()
-        .ok_or_else(|| "该版本没有匹配的推荐安装包。".to_string())
+        .filter(|asset| is_recommended_asset(&asset.name, &HARDWARE_INFO.0))
+        .collect();
+    if recommended.len() == 1 {
+        return Ok(UpdateAssetSelection::Exact(recommended[0]));
+    }
+    if assets.is_empty() {
+        return Err("该版本没有匹配当前平台的安装包。".to_string());
+    }
+    Ok(UpdateAssetSelection::NeedsChoice(sort_choice_assets(
+        assets,
+        &HARDWARE_INFO.0,
+    )))
+}
+
+/// 后端大类：「CUDA 12.4」→「CUDA」，「ROCm gfx110X」→「ROCm」。
+fn backend_family(backend: &str) -> String {
+    backend
+        .split_whitespace()
+        .next()
+        .unwrap_or(backend)
+        .to_ascii_lowercase()
+}
+
+/// 候选包排序：本机推荐后端优先，其余按后端类别与名称，保证列表顺序稳定。
+pub(crate) fn sort_choice_assets<'a>(
+    mut assets: Vec<&'a GhAsset>,
+    recommended_backends: &[String],
+) -> Vec<&'a GhAsset> {
+    assets.sort_by(|a, b| {
+        let a_rec = is_recommended_asset(&a.name, recommended_backends);
+        let b_rec = is_recommended_asset(&b.name, recommended_backends);
+        b_rec
+            .cmp(&a_rec)
+            .then_with(|| asset_rank(&a.name).cmp(&asset_rank(&b.name)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    assets
+}
+
+/// 列出某版本更新到目标 tag 时的可选安装包（仅本平台兼容项），供前端弹窗让用户选择。
+/// 返回的 assets 已按「本机推荐优先」排序；auto_name 非空表示身份线索能唯一确定、可自动选。
+#[derive(Debug, Clone, Serialize)]
+pub struct RuntimeUpdateAssets {
+    pub tag: String,
+    pub auto_name: String,
+    pub assets: Vec<AssetView>,
+}
+
+#[tauri::command]
+pub async fn list_runtime_update_assets(
+    id: String,
+    tag: String,
+) -> Result<RuntimeUpdateAssets, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tag = tag.trim().to_string();
+        if tag.is_empty() {
+            return Err("目标版本标签为空。".to_string());
+        }
+        let app_data = crate::resolve_app_data()?;
+        let path = store_path(&app_data);
+        let entry = {
+            let _guard = RUNTIME_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let store = load_store_checked(&path)?;
+            store
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.id == id)
+                .cloned()
+                .ok_or_else(|| "未找到该版本。".to_string())?
+        };
+        let source = entry
+            .source
+            .as_ref()
+            .filter(|source| source.kind == "github" && !source.repo.trim().is_empty())
+            .ok_or_else(|| "尚未配置 GitHub 更新源。".to_string())?;
+        let resolved = resolve_source(None, Some(&source.repo))?;
+        let release = fetch_release(&resolved.repo, &tag)?;
+        if release.draft {
+            return Err("目标版本尚未正式发布。".to_string());
+        }
+        let selection = select_update_asset(&entry, &resolved, &release)?;
+        let (auto_name, chosen) = match selection {
+            UpdateAssetSelection::Exact(asset) => (asset.name.clone(), vec![asset]),
+            UpdateAssetSelection::NeedsChoice(assets) => (String::new(), assets),
+        };
+        let assets = chosen
+            .into_iter()
+            .map(|asset| {
+                let extra_size = find_cudart_asset(&release, asset)
+                    .map(|extra| extra.size)
+                    .unwrap_or(0);
+                AssetView {
+                    name: asset.name.clone(),
+                    label: asset_label(&asset.name),
+                    size: asset.size,
+                    extra_size,
+                    url: asset.browser_download_url.clone(),
+                    backend: asset_backend(&asset.name),
+                    recommended: is_recommended_asset(&asset.name, &HARDWARE_INFO.0),
+                }
+            })
+            .collect();
+        Ok(RuntimeUpdateAssets {
+            tag: release.tag_name,
+            auto_name,
+            assets,
+        })
+    })
+    .await
+    .map_err(|err| format!("获取更新安装包失败：{err}"))?
 }
 
 fn runtime_update_error(code: &str, detail: &str) -> String {
@@ -1256,6 +1397,7 @@ pub async fn update_runtime_version(
     task_id: String,
     id: String,
     tag: String,
+    asset_name: Option<String>,
 ) -> Result<UpdateRuntimeResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (slot, _slot_guard) = begin_runtime_install(&task_id).map_err(|err| {
@@ -1368,9 +1510,31 @@ pub async fn update_runtime_version(
                 "目标版本不属于当前更新通道。",
             ));
         }
-        let main = select_update_asset(&current_entry, &resolved, &release)
-            .map_err(|err| runtime_update_error("no_asset", &err))?
-            .clone();
+        // 前端弹窗选定的安装包优先；未指定时走自动选包，身份线索模糊则拒绝并提示先选择。
+        let main = match asset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) => filtered_release_assets(&resolved, &release)
+                .into_iter()
+                .find(|asset| asset.name == name)
+                .ok_or_else(|| {
+                    runtime_update_error("no_asset", "所选安装包不在该版本中或不适用于当前平台。")
+                })?
+                .clone(),
+            None => match select_update_asset(&current_entry, &resolved, &release)
+                .map_err(|err| runtime_update_error("no_asset", &err))?
+            {
+                UpdateAssetSelection::Exact(asset) => asset.clone(),
+                UpdateAssetSelection::NeedsChoice(_) => {
+                    return Err(runtime_update_error(
+                        "needs_asset_choice",
+                        "无法确定当前版本对应的安装包，请先在弹窗中选择。",
+                    ));
+                }
+            },
+        };
         let mut staged_temp = None;
         // 覆盖已开始且未能自动还原：备份还在临时目录里，必须保留现场供启动恢复。
         let mut preserve_scene = false;

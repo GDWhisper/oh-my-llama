@@ -1042,6 +1042,7 @@ pub fn run() {
             sources::list_runtime_sources,
             sources::list_source_releases,
             sources::check_runtime_update,
+            sources::list_runtime_update_assets,
             sources::install_runtime,
             sources::update_runtime_version,
             sources::cancel_runtime_install,
@@ -6402,10 +6403,14 @@ version: 5412 (deadbeef)\n";
                 },
             ],
         };
+        let exact_name = |selection: crate::sources::UpdateAssetSelection<'_>| match selection {
+            crate::sources::UpdateAssetSelection::Exact(asset) => asset.name.clone(),
+            crate::sources::UpdateAssetSelection::NeedsChoice(_) => {
+                panic!("expected exact selection")
+            }
+        };
         assert_eq!(
-            select_update_asset(&current, &custom, &update_release)
-                .unwrap()
-                .name,
+            exact_name(select_update_asset(&current, &custom, &update_release).unwrap()),
             "my-fork-b5001-cuda-12.4.zip"
         );
 
@@ -6413,9 +6418,7 @@ version: 5412 (deadbeef)\n";
         let mut backend_only = current.clone();
         backend_only.source = None;
         assert_eq!(
-            select_update_asset(&backend_only, &custom, &update_release)
-                .unwrap()
-                .name,
+            exact_name(select_update_asset(&backend_only, &custom, &update_release).unwrap()),
             "my-fork-b5001-cuda-12.4.zip"
         );
         let mut missing_backend = update_release.clone();
@@ -6465,6 +6468,125 @@ version: 5412 (deadbeef)\n";
             }],
         };
         assert!(select_update_asset(&avx2_current, &custom, &avx512_release).is_err());
+
+        // 手动登记只有笼统「CUDA」、没有版本号：多个 CUDA 候选必须交给用户选，
+        // 绝不静默落到列表里排前面的 12.4（用户原本是 13 的事故场景）。
+        // 资产名不带 OS 令牌，走 custom 兜底匹配，保证三平台都能过滤出候选。
+        let mut generic_cuda = current.clone();
+        generic_cuda.source = None;
+        generic_cuda.backend = "CUDA".into();
+        let multi_cuda_release = GhRelease {
+            tag_name: "b5001".into(),
+            name: Some("b5001".into()),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "my-fork-b5001-cuda-12.4.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-cuda-13.5.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-vulkan.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-rocm-gfx110X.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-cpu.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+            ],
+        };
+        match select_update_asset(&generic_cuda, &custom, &multi_cuda_release).unwrap() {
+            crate::sources::UpdateAssetSelection::NeedsChoice(assets) => {
+                let names: Vec<&str> = assets.iter().map(|asset| asset.name.as_str()).collect();
+                // 只列同大类（CUDA）候选，不混入 Vulkan / ROCm / CPU。
+                assert_eq!(names.len(), 2);
+                assert!(names.iter().all(|name| name.contains("cuda")));
+            }
+            crate::sources::UpdateAssetSelection::Exact(_) => {
+                panic!("generic CUDA must not auto-pick among multiple CUDA versions")
+            }
+        }
+        // 同大类只有一个候选时可以自动选。
+        let single_cuda_release = GhRelease {
+            assets: vec![GhAsset {
+                name: "my-fork-b5001-cuda-13.5.zip".into(),
+                size: 1,
+                browser_download_url: String::new(),
+            }],
+            ..multi_cuda_release.clone()
+        };
+        assert_eq!(
+            exact_name(select_update_asset(&generic_cuda, &custom, &single_cuda_release).unwrap()),
+            "my-fork-b5001-cuda-13.5.zip"
+        );
+        // 完全没有身份线索且推荐包不唯一：同样交给用户选，而不是拿第一个。
+        // 只放两个 CUDA 资产：NVIDIA 机器推荐数为 2、其它硬件为 0，都走 NeedsChoice，
+        // 不依赖本机硬件与平台。
+        let mut no_identity = current.clone();
+        no_identity.source = None;
+        no_identity.backend = String::new();
+        let two_cuda_release = GhRelease {
+            assets: vec![
+                GhAsset {
+                    name: "my-fork-b5001-cuda-12.4.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-cuda-13.5.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+            ],
+            ..multi_cuda_release.clone()
+        };
+        match select_update_asset(&no_identity, &custom, &two_cuda_release).unwrap() {
+            crate::sources::UpdateAssetSelection::NeedsChoice(assets) => {
+                assert_eq!(assets.len(), 2);
+            }
+            crate::sources::UpdateAssetSelection::Exact(_) => {
+                panic!("no identity must not silently auto-pick")
+            }
+        }
+
+        // 候选排序：推荐后端优先，其次按后端类别（CUDA 先于 Vulkan/CPU），最后按名称。
+        let sort_asset = |name: &str| GhAsset {
+            name: name.into(),
+            size: 1,
+            browser_download_url: String::new(),
+        };
+        let unsorted = [
+            sort_asset("my-fork-b5001-cpu.zip"),
+            sort_asset("my-fork-b5001-vulkan.zip"),
+            sort_asset("my-fork-b5001-cuda-13.5.zip"),
+            sort_asset("my-fork-b5001-cuda-12.4.zip"),
+        ];
+        let refs: Vec<&GhAsset> = unsorted.iter().collect();
+        let sorted = crate::sources::sort_choice_assets(refs, &["Vulkan".to_string()]);
+        let names: Vec<&str> = sorted.iter().map(|asset| asset.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "my-fork-b5001-vulkan.zip",
+                "my-fork-b5001-cuda-12.4.zip",
+                "my-fork-b5001-cuda-13.5.zip",
+                "my-fork-b5001-cpu.zip",
+            ]
+        );
 
         // 验证编辑时同步写入自定义 source 与 probe 快照，以及传入 None 时清空 source。
         let dir = test_temp_dir("custom_source_update");

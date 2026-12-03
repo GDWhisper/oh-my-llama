@@ -21,7 +21,12 @@ export interface EnqueueRuntimeDownloadInput {
 }
 
 interface QueueCallbacks {
-  updateVersion: (id: string, tag: string, taskId: string) => Promise<UpdateRuntimeResult>;
+  updateVersion: (
+    id: string,
+    tag: string,
+    taskId: string,
+    assetName?: string,
+  ) => Promise<UpdateRuntimeResult>;
   onUpdateSucceeded: (result: UpdateRuntimeResult, task: RuntimeTask) => void | Promise<void>;
   onDownloadSucceeded: (result: InstallRuntimeResult, task: RuntimeTask) => void | Promise<void>;
 }
@@ -84,6 +89,7 @@ export function useRuntimeTasks(callbacks: QueueCallbacks) {
               next.runtimeId ?? '',
               next.tag,
               next.id,
+              next.assetName,
             );
             try {
               await callbacksRef.current.onUpdateSucceeded(result, next);
@@ -190,15 +196,16 @@ export function useRuntimeTasks(callbacks: QueueCallbacks) {
   );
 
   const enqueueUpdate = useCallback(
-    (runtime: RuntimeView, tag: string) =>
+    (runtime: RuntimeView, tag: string, assetName?: string) =>
       enqueue({
         kind: 'update',
-        key: `update:${runtime.id}:${tag}`,
+        key: `update:${runtime.id}:${tag}:${assetName ?? ''}`,
         title: runtime.name,
         subtitle: tag,
         runtimeId: runtime.id,
         runtimeExePath: runtime.exe_path,
         tag,
+        assetName,
       }),
     [enqueue],
   );

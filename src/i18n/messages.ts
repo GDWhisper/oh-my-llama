@@ -793,12 +793,20 @@ export const zh = {
   'versions.updatedTo': '已更新到 {tag}',
   'versions.updatedWithWarning': '已更新到 {tag}，但需要注意：{warning}',
   'versions.updateCommitting': '正在完成…',
+  'versions.assetChoiceTitle': '为「{name}」选择 {tag} 的安装包',
+  'versions.assetChoiceHint':
+    '当前版本登记的后端信息不足以唯一确定安装包，请选择要覆盖安装的新包。更新只替换原目录里的同名文件，其它文件不动。',
+  'versions.assetChoiceLoading': '正在获取安装包列表…',
+  'versions.assetChoiceEmpty': '该版本没有适用于当前平台的安装包。',
+  'versions.assetChoiceConfirm': '更新所选包',
   'versions.updateError.notFound': '未找到要更新的运行时。',
   'versions.updateError.noSource': '该版本尚未配置可用的 GitHub 更新源。',
   'versions.updateError.alreadyLatest': '该版本已经是最新，无需更新。',
   'versions.updateError.running': '该版本正在运行中，请先停止服务后再更新。',
   'versions.updateError.invalidTarget': '目标版本无效或不属于当前更新通道，请重新检查更新。',
   'versions.updateError.noAsset': '新版中找不到与当前版本匹配的安装包。',
+  'versions.updateError.needsAssetChoice':
+    '无法确定当前版本对应的安装包，请重新点击更新并在弹窗中选择。',
   'versions.updateError.busy': '已有版本正在下载或安装，请稍后重试。',
   'versions.updateError.cancelled': '已取消更新。',
   'versions.updateError.selfCheckFailed': '新版启动程序自检失败，已取消更新。',
@@ -1765,6 +1773,12 @@ export const en: Record<MessageKey, string> = {
   'versions.updatedTo': 'Updated to {tag}',
   'versions.updatedWithWarning': 'Updated to {tag}, with note: {warning}',
   'versions.updateCommitting': 'Finishing…',
+  'versions.assetChoiceTitle': 'Choose the {tag} package for “{name}”',
+  'versions.assetChoiceHint':
+    'The registered backend info is not specific enough to pick a package automatically. Choose the new package to install over the current folder: only files with the same name are replaced, other files are left untouched.',
+  'versions.assetChoiceLoading': 'Loading package list…',
+  'versions.assetChoiceEmpty': 'This release has no package for the current platform.',
+  'versions.assetChoiceConfirm': 'Update with selection',
   'versions.updateError.notFound': 'The runtime to update was not found.',
   'versions.updateError.noSource': 'No usable GitHub update source is configured for this runtime.',
   'versions.updateError.alreadyLatest': 'This runtime is already up to date.',
@@ -1773,6 +1787,8 @@ export const en: Record<MessageKey, string> = {
     'The target release is invalid or outside the current update channel. Check for updates again.',
   'versions.updateError.noAsset':
     'No install asset matching the current runtime was found in the new release.',
+  'versions.updateError.needsAssetChoice':
+    'The package for this runtime cannot be determined automatically. Click Update again and choose one in the dialog.',
   'versions.updateError.busy':
     'Another runtime is being downloaded or installed. Try again shortly.',
   'versions.updateError.cancelled': 'Update cancelled.',

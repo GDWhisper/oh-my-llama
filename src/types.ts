@@ -301,6 +301,14 @@ export interface UpdateRuntimeResult {
   warning: string;
 }
 
+// list_runtime_update_assets：更新到目标 tag 的可选安装包。
+// auto_name 非空表示身份线索能唯一确定、无需用户选择。
+export interface RuntimeUpdateAssets {
+  tag: string;
+  auto_name: string;
+  assets: SourceAsset[];
+}
+
 export type RuntimeTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 
 export interface RuntimeTask {

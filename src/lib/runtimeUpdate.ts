@@ -8,6 +8,7 @@ const UPDATE_ERROR_KEYS = {
   running: 'versions.updateError.running',
   invalid_target: 'versions.updateError.invalidTarget',
   no_asset: 'versions.updateError.noAsset',
+  needs_asset_choice: 'versions.updateError.needsAssetChoice',
   busy: 'versions.updateError.busy',
   cancelled: 'versions.updateError.cancelled',
   self_check_failed: 'versions.updateError.selfCheckFailed',

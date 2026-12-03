@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   RuntimeDetect,
   RuntimeProbe,
+  RuntimeUpdateAssets,
   RuntimeUpdateChannel,
   RuntimeUpdateCheck,
   RuntimeView,
@@ -155,14 +156,25 @@ export function useRuntimes() {
   );
 
   const updateVersion = useCallback(
-    async (id: string, tag: string, taskId: string) => {
+    async (id: string, tag: string, taskId: string, assetName?: string) => {
       try {
-        return await invoke<UpdateRuntimeResult>('update_runtime_version', { id, tag, taskId });
+        return await invoke<UpdateRuntimeResult>('update_runtime_version', {
+          id,
+          tag,
+          taskId,
+          assetName: assetName ?? null,
+        });
       } finally {
         await refresh();
       }
     },
     [refresh],
+  );
+
+  const listUpdateAssets = useCallback(
+    (id: string, tag: string) =>
+      invoke<RuntimeUpdateAssets>('list_runtime_update_assets', { id, tag }),
+    [],
   );
 
   return {
@@ -179,6 +191,7 @@ export function useRuntimes() {
     probe,
     checkUpdate,
     updateVersion,
+    listUpdateAssets,
     setKind,
     migrateConfigs,
   };

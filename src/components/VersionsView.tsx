@@ -12,9 +12,11 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { KindBadge } from './KindBadge';
 import { RuntimeDialog } from './RuntimeDialog';
 import { RuntimeUpdateDialog } from './RuntimeUpdateDialog';
+import { RuntimeAssetChoiceDialog } from './RuntimeAssetChoiceDialog';
 import { SourceDialog, type SourceDialogTarget } from './SourceDialog';
 import type { ToastTone } from './Toast';
 import type {
+  RuntimeUpdateAssets,
   RuntimeUpdateChannel,
   RuntimeUpdateCheck,
   RuntimeView,
@@ -87,6 +89,7 @@ export function VersionsView({
     remove,
     probe,
     checkUpdate,
+    listUpdateAssets,
     setKind,
     migrateConfigs,
   } = runtimesState;
@@ -127,6 +130,30 @@ export function VersionsView({
   const [adopting, setAdopting] = useState(false);
   const [updateTaskId, setUpdateTaskId] = useState<string | null>(null);
   const updateTask = runtimeTasks.tasks.find((task) => task.id === updateTaskId) ?? null;
+  // 一键更新前的选包弹窗：先问后端能否唯一确定安装包，不能则让用户选。
+  const [assetChoice, setAssetChoice] = useState<{
+    runtime: RuntimeView;
+    tag: string;
+    initial: RuntimeUpdateAssets;
+  } | null>(null);
+  const [resolvingUpdateId, setResolvingUpdateId] = useState<string | null>(null);
+
+  const startUpdate = async (runtime: RuntimeView, tag: string) => {
+    if (resolvingUpdateId) return;
+    setResolvingUpdateId(runtime.id);
+    try {
+      const result = await listUpdateAssets(runtime.id, tag);
+      if (result.auto_name) {
+        setUpdateTaskId(runtimeTasks.enqueueUpdate(runtime, tag, result.auto_name));
+      } else {
+        setAssetChoice({ runtime, tag, initial: result });
+      }
+    } catch (err) {
+      showToast(String(err), 'error');
+    } finally {
+      setResolvingUpdateId(null);
+    }
+  };
 
   useEffect(() => {
     if (updateTask?.status === 'succeeded') setUpdateTaskId(null);
@@ -807,17 +834,17 @@ export function VersionsView({
                 {canUpdate && updateInfo && (
                   <Button
                     type="button"
-                    disabled={isRunningThis || runtime.missing}
+                    disabled={isRunningThis || runtime.missing || resolvingUpdateId === runtime.id}
                     title={isRunningThis ? t('versions.removeRunning') : undefined}
-                    onClick={() =>
-                      setUpdateTaskId(runtimeTasks.enqueueUpdate(runtime, updateInfo.latest_tag))
-                    }
+                    onClick={() => void startUpdate(runtime, updateInfo.latest_tag)}
                   >
                     {updateTask?.status === 'queued'
                       ? t('runtimeTasks.status.queued')
                       : updateTask
                         ? t('versions.updating')
-                        : t('versions.updateNow')}
+                        : resolvingUpdateId === runtime.id
+                          ? t('versions.assetChoiceLoading')
+                          : t('versions.updateNow')}
                   </Button>
                 )}
                 <Button
@@ -866,6 +893,22 @@ export function VersionsView({
         }}
         onClose={() => setUpdateTaskId(null)}
       />
+
+      {assetChoice && (
+        <RuntimeAssetChoiceDialog
+          runtime={assetChoice.runtime}
+          tag={assetChoice.tag}
+          initial={assetChoice.initial}
+          listUpdateAssets={listUpdateAssets}
+          onConfirm={(assetName) => {
+            setUpdateTaskId(
+              runtimeTasks.enqueueUpdate(assetChoice.runtime, assetChoice.tag, assetName),
+            );
+            setAssetChoice(null);
+          }}
+          onClose={() => setAssetChoice(null)}
+        />
+      )}
 
       <SourceDialog
         open={sourceOpen}
