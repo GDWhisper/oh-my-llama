@@ -7234,4 +7234,45 @@ version: 5412 (deadbeef)\n";
         assert_eq!(updated.source.as_ref().unwrap().tag, "b13000");
         assert_eq!(store.runtimes[0], updated);
     }
+
+    #[test]
+    fn cuda_major_from_dlls_detects_installed_major_version() {
+        use crate::runtimes::cuda_major_from_dlls;
+
+        let dir = test_temp_dir("cuda-major");
+        // CUDA 13 的运行时 DLL：文件名后缀就是主版本号。
+        std::fs::write(dir.join("cudart64_13.dll"), b"").unwrap();
+        std::fs::write(dir.join("cublas64_13.dll"), b"").unwrap();
+        std::fs::write(dir.join("cublasLt64_13.dll"), b"").unwrap();
+        assert_eq!(cuda_major_from_dlls(&dir), Some(13));
+
+        // 混入 12 的 DLL：主版本不一致，不猜。
+        std::fs::write(dir.join("cudart64_12.dll"), b"").unwrap();
+        assert_eq!(cuda_major_from_dlls(&dir), None);
+
+        // 没有 CUDA DLL：返回 None。
+        let empty = test_temp_dir("cuda-major-empty");
+        assert_eq!(cuda_major_from_dlls(&empty), None);
+
+        // 只有 cublasLt64_ 前缀也能识别。
+        let lt_dir = test_temp_dir("cuda-major-lt");
+        std::fs::write(lt_dir.join("cublasLt64_13.dll"), b"").unwrap();
+        assert_eq!(cuda_major_from_dlls(&lt_dir), Some(13));
+
+        // 传入文件路径时扫其所在目录（exe 与 DLL 同级）。
+        let exe = lt_dir.join("llama-server.exe");
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(cuda_major_from_dlls(&exe), Some(13));
+    }
+
+    #[test]
+    fn cuda_major_of_backend_parses_label() {
+        use crate::sources::cuda_major_of_backend;
+
+        assert_eq!(cuda_major_of_backend("CUDA 13.5"), Some(13));
+        assert_eq!(cuda_major_of_backend("CUDA 12.4"), Some(12));
+        assert_eq!(cuda_major_of_backend("CUDA"), None);
+        assert_eq!(cuda_major_of_backend("Vulkan"), None);
+        assert_eq!(cuda_major_of_backend(""), None);
+    }
 }

@@ -345,6 +345,33 @@ fn cuda_version_from_path(path: &Path) -> Option<String> {
     }
 }
 
+/// 从目录里的 CUDA 运行时 DLL 文件名探测 CUDA 主版本：cudart64_13.dll / cublas64_12.dll
+/// 的文件名后缀就是主版本号，比路径关键词可靠（手动登记的目录路径往往不含版本信息）。
+/// 传入文件路径时扫其所在目录（exe 与 DLL 同级）。多个 DLL 主版本不一致时返回 None，不猜。
+pub(crate) fn cuda_major_from_dlls(path: &Path) -> Option<u32> {
+    let dir = if path.is_file() { path.parent()? } else { path };
+    let mut files = Vec::new();
+    collect_dir_filenames(dir, &mut files);
+    let mut majors: Vec<u32> = Vec::new();
+    for name in &files {
+        for prefix in ["cudart64_", "cublas64_", "cublaslt64_"] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if let Ok(major) = digits.parse::<u32>() {
+                    if !majors.contains(&major) {
+                        majors.push(major);
+                    }
+                }
+            }
+        }
+    }
+    if majors.len() == 1 {
+        Some(majors[0])
+    } else {
+        None
+    }
+}
+
 /// 推断本地运行时加速后端：优先依据 exe 同级 / 根目录内的特征 DLL，
 /// 其次匹配路径关键词（按 token 匹配避免误命中）。
 pub(crate) fn infer_backend(exe: Option<&Path>, root: &Path) -> String {

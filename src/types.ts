@@ -268,6 +268,8 @@ export interface SourceAsset {
   url: string;
   backend: string;
   recommended: boolean;
+  // 与当前已装版本的后端版本一致（更新选包弹窗用）；下载场景恒为 false。
+  current?: boolean;
 }
 
 export interface SourceRelease {

@@ -382,6 +382,9 @@ pub struct AssetView {
     pub url: String,
     pub backend: String,
     pub recommended: bool,
+    /// 与当前已装版本的后端版本一致（更新选包弹窗用）；下载场景恒为 false。
+    #[serde(default)]
+    pub current: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1285,6 +1288,13 @@ fn backend_family(backend: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 从后端标签解析 CUDA 主版本：「CUDA 13.5」→ 13；非 CUDA 或无版本号返回 None。
+pub(crate) fn cuda_major_of_backend(backend: &str) -> Option<u32> {
+    let rest = backend.trim().strip_prefix("CUDA")?.trim();
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
 /// 候选包排序：本机推荐后端优先，其余按后端类别与名称，保证列表顺序稳定。
 pub(crate) fn sort_choice_assets<'a>(
     mut assets: Vec<&'a GhAsset>,
@@ -1349,20 +1359,75 @@ pub async fn list_runtime_update_assets(
             UpdateAssetSelection::Exact(asset) => (asset.name.clone(), vec![asset]),
             UpdateAssetSelection::NeedsChoice(assets) => (String::new(), assets),
         };
+        // 当前已装版本的后端版本：登记信息带版本号就用它；只有笼统「CUDA」时
+        // 从目录里的 cudart64_N / cublas64_N DLL 文件名探测主版本，用于标记「当前版本」。
+        let current_backend = asset_backend(
+            entry
+                .source
+                .as_ref()
+                .map(|source| {
+                    source
+                        .url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .split('?')
+                        .next()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+        );
+        let current_backend = if current_backend.is_empty() {
+            entry.backend.trim().to_string()
+        } else {
+            current_backend
+        };
+        let current_cuda_major = cuda_major_of_backend(&current_backend).or_else(|| {
+            if backend_family(&current_backend) == "cuda" {
+                let root = Path::new(entry.root.trim());
+                let exe = crate::runtimes::resolve_exe(&entry);
+                crate::runtimes::cuda_major_from_dlls(Path::new(&exe))
+                    .or_else(|| crate::runtimes::cuda_major_from_dlls(root))
+            } else {
+                None
+            }
+        });
+        // 登记标签带小版本（如 CUDA 12.4）时只标完全一致的包（登记信息优先于磁盘实测，
+        // 不再用主版本兜底，避免 12.4/12.7 并列或标签与 DLL 冲突时双标）；
+        // 只有主版本（DLL 探测或笼统标签）时才按主版本标。
+        let current_has_minor = current_backend
+            .trim()
+            .strip_prefix("CUDA")
+            .map(str::trim)
+            .is_some_and(|rest| rest.contains('.'));
         let assets = chosen
             .into_iter()
             .map(|asset| {
                 let extra_size = find_cudart_asset(&release, asset)
                     .map(|extra| extra.size)
                     .unwrap_or(0);
+                let backend = asset_backend(&asset.name);
+                let current = if current_has_minor {
+                    !backend.is_empty() && backend.eq_ignore_ascii_case(&current_backend)
+                } else {
+                    match (current_cuda_major, cuda_major_of_backend(&backend)) {
+                        (Some(installed), Some(candidate)) => installed == candidate,
+                        _ => {
+                            !current_backend.is_empty()
+                                && !backend.is_empty()
+                                && backend.eq_ignore_ascii_case(&current_backend)
+                        }
+                    }
+                };
                 AssetView {
                     name: asset.name.clone(),
                     label: asset_label(&asset.name),
                     size: asset.size,
                     extra_size,
                     url: asset.browser_download_url.clone(),
-                    backend: asset_backend(&asset.name),
+                    backend,
                     recommended: is_recommended_asset(&asset.name, &HARDWARE_INFO.0),
+                    current,
                 }
             })
             .collect();
@@ -2564,6 +2629,7 @@ pub(crate) fn release_view(
                 url: asset.browser_download_url.clone(),
                 backend: asset_backend(&asset.name),
                 recommended: is_recommended_asset(&asset.name, recommended_backends),
+                current: false,
             }
         })
         .collect();

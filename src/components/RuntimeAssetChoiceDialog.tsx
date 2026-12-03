@@ -14,6 +14,16 @@ interface Props {
   onClose: () => void;
 }
 
+// 默认选中：能唯一确定用 auto_name；否则优先与当前已装版本一致的包，再退到列表首位。
+function pickDefaultAsset(result: RuntimeUpdateAssets): string {
+  return (
+    result.auto_name ||
+    result.assets.find((asset) => asset.current)?.name ||
+    result.assets[0]?.name ||
+    ''
+  );
+}
+
 // 更新前的安装包选择：当前版本的身份线索（后端/指令集）不足以唯一确定新包时，
 // 由用户在这里明确选择，避免静默装成另一个 CUDA 版本或后端。
 export function RuntimeAssetChoiceDialog({
@@ -27,7 +37,7 @@ export function RuntimeAssetChoiceDialog({
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [assets, setAssets] = useState<SourceAsset[] | null>(initial.assets);
-  const [assetName, setAssetName] = useState(initial.auto_name || initial.assets[0]?.name || '');
+  const [assetName, setAssetName] = useState(pickDefaultAsset(initial));
   const [error, setError] = useState(
     initial.assets.length === 0 ? t('versions.assetChoiceEmpty') : '',
   );
@@ -52,7 +62,7 @@ export function RuntimeAssetChoiceDialog({
           return;
         }
         setAssets(result.assets);
-        setAssetName(result.auto_name || result.assets[0].name);
+        setAssetName(pickDefaultAsset(result));
       })
       .catch((err) => {
         if (!disposed) setError(String(err));
@@ -102,8 +112,10 @@ export function RuntimeAssetChoiceDialog({
                   <span className="source-asset-main">
                     <span className="source-asset-label">
                       {labelText}
-                      {asset.recommended && (
-                        <span className="source-badge">{t('source.recommended')}</span>
+                      {asset.current && (
+                        <span className="source-badge source-badge--installed">
+                          {t('versions.assetChoiceCurrent')}
+                        </span>
                       )}
                     </span>
                     <span className="source-asset-name" title={asset.name}>
