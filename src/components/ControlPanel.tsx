@@ -1,9 +1,10 @@
 import type { RuntimeView, ServerConfig, ServerStatus } from '../types';
 import { modelBasename } from '../lib/advanced';
-import { fileBaseName, pathKey } from '../lib/runtimeUtils';
+import { fileBaseName, formatBuildLabel, pathKey } from '../lib/runtimeUtils';
 import { serverStatusState } from '../lib/statusState';
 import { useI18n } from '../i18n';
 import { Button } from './Button';
+import { KindBadge } from './KindBadge';
 
 interface Props {
   status: ServerStatus | null;
@@ -44,6 +45,23 @@ export function ControlPanel({
     return fileBaseName(exePath) || exePath;
   };
 
+  // 当前版本行与「llama.cpp 版本」卡片同源：名称 + 家族 · 构建号 · 后端，
+  // 已登记的版本再附官方/分支/自定义只读徽标；未登记路径只显示文件名。
+  const configuredExe = config?.llama_server_path.trim() ?? '';
+  const configuredKey = pathKey(configuredExe);
+  const configuredRuntime = configuredKey
+    ? runtimes.find((rt) => pathKey(rt.exe_path) === configuredKey)
+    : undefined;
+  const runtimeMeta = configuredRuntime
+    ? [
+        configuredRuntime.family,
+        formatBuildLabel(configuredRuntime.build),
+        configuredRuntime.backend,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
   // 当前模型小字提示：空路径显示"未选择"，文件不存在红字告警，否则显示当前模型文件名。
   // 置于服务控制内、预览地址上方，启动前即可看到将要加载哪个模型。
   let modelHint: string | undefined;
@@ -61,7 +79,6 @@ export function ControlPanel({
     }
   }
 
-  const configuredExe = config?.llama_server_path.trim() ?? '';
   const runningExe = status?.managed ? status.exe_path.trim() : '';
   const runtimeMismatch =
     Boolean(status?.managed && runningExe) && pathKey(runningExe) !== pathKey(configuredExe);
@@ -93,10 +110,20 @@ export function ControlPanel({
           </div>
         )}
         {config && (
-          <div className="field-hint control-hint">
-            {configuredExe
-              ? t('control.currentRuntime', { name: describeRuntime(configuredExe) })
-              : t('control.runtimeNone')}
+          <div className="field-hint control-hint control-runtime-line">
+            {configuredRuntime ? (
+              <>
+                {t('control.currentRuntime', { name: configuredRuntime.name })}
+                <KindBadge kind={configuredRuntime.kind} />
+                <span className="runtime-line-meta">
+                  {runtimeMeta || t('versions.buildUnknown')}
+                </span>
+              </>
+            ) : configuredExe ? (
+              t('control.currentRuntime', { name: describeRuntime(configuredExe) })
+            ) : (
+              t('control.runtimeNone')
+            )}
           </div>
         )}
         {runtimeMismatch && (

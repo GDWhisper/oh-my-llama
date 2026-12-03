@@ -1867,6 +1867,21 @@ button:disabled {
   font-weight: 400;
 }
 
+/* 「当前版本」行：名称后跟分类徽标与详情小字（家族 · 构建号 · 后端），
+   flex 居中对齐避免 11px 徽标把 12px 提示文字顶偏；详情与模型大小同套淡色左间距。 */
+.control-runtime-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.runtime-line-meta {
+  margin-left: 4px;
+  color: var(--ink-3);
+  font-weight: 400;
+}
+
 /* 终端视口：不滚动的定位容器，内含滚动的 .terminal 与悬浮的“回到底部”按钮。
    按钮相对本层定位，才能始终固定在日志区右下角、不随内容滚走。 */
 .terminal-viewport {
