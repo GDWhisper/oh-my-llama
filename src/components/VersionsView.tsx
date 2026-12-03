@@ -5,7 +5,13 @@ import { useI18n, type MessageKey } from '../i18n';
 import type { useRuntimes } from '../hooks/useRuntimes';
 import type { RuntimeTasksApi } from '../hooks/useRuntimeTasks';
 import type { RuntimeUpdateChecksApi } from '../hooks/useRuntimeUpdateChecks';
-import { formatBytes, meaningfulFolderName, parentDirOf, pathKey } from '../lib/runtimeUtils';
+import {
+  formatBuildLabel,
+  formatBytes,
+  meaningfulFolderName,
+  parentDirOf,
+  pathKey,
+} from '../lib/runtimeUtils';
 import { canOfferRuntimeUpdate } from '../lib/runtimeUpdate';
 import { serverStatusState } from '../lib/statusState';
 import { Button } from './Button';
@@ -192,7 +198,7 @@ export function VersionsView({
           runtime.name,
           runtime.family,
           runtime.backend,
-          runtime.build,
+          formatBuildLabel(runtime.build),
           runtime.exe_path,
         ].some((value) => value.toLowerCase().includes(keyword));
       })
@@ -623,7 +629,7 @@ export function VersionsView({
               : runtime.used_by.length > 0
                 ? t('versions.removeUsed')
                 : undefined;
-          const metaLine = [runtime.family, runtime.build, runtime.backend]
+          const metaLine = [runtime.family, formatBuildLabel(runtime.build), runtime.backend]
             .filter(Boolean)
             .join(' · ');
           const hasGithubSource =

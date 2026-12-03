@@ -5116,6 +5116,30 @@ enabled_advanced_params = ["ctx_size"]
         assert_eq!(build_only.build, "b5412");
         assert!(build_only.commit.is_empty());
 
+        // 新版格式：语义化版本 + 括号内 build/commit，build 取构建号而非 1.1.0-dev。
+        let modern = parse_version_line(
+            "version: 1.1.0-dev (build 12939, commit 0df40737c)\nbuilt with Clang 22.1.8 for Windows x86_64\n",
+        )
+        .expect("新版版本行应可解析");
+        assert_eq!(modern.build, "12939");
+        assert_eq!(modern.commit, "0df40737c");
+        assert_eq!(
+            modern.line,
+            "version: 1.1.0-dev (build 12939, commit 0df40737c)"
+        );
+
+        // build: 键名 + 括号内带冒号的变体同样取构建号。
+        let build_key = parse_version_line("build: 1.1.0-dev (build: 12939, commit: abc1234)")
+            .expect("build 键新格式应可解析");
+        assert_eq!(build_key.build, "12939");
+        assert_eq!(build_key.commit, "abc1234");
+
+        // 括号内只有 build 没有 commit：commit 留空。
+        let no_commit =
+            parse_version_line("version: 1.1.0-dev (build 12939)").expect("无 commit 应可解析");
+        assert_eq!(no_commit.build, "12939");
+        assert!(no_commit.commit.is_empty());
+
         assert!(parse_version_line("no build info here").is_none());
     }
 

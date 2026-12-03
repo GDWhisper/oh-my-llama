@@ -69,3 +69,11 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   return `${Math.max(0, Math.round(bytes))} B`;
 }
+
+// 卡片上的构建号展示：纯数字构建号补 b 前缀（与 GitHub tag b12939 一致）；
+// 已带 b/v 前缀或非数字（如旧登记误存的 1.1.0-dev）原样返回。
+export function formatBuildLabel(build: string): string {
+  const trimmed = build.trim();
+  if (/^\d+$/.test(trimmed)) return `b${trimmed}`;
+  return trimmed;
+}

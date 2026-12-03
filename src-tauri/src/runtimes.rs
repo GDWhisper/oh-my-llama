@@ -457,6 +457,9 @@ pub(crate) fn infer_backend(exe: Option<&Path>, root: &Path) -> String {
 
 /// 解析 `--version` 输出里的版本行。只认行首为 `build:` 或 `version:` 的行，
 /// 避免误抓 `CUDA Driver Version:`、`Runtime Version:` 等驱动/库输出。
+/// 新版格式 `version: 1.1.0-dev (build 12939, commit 0df40737c)`：首个 token 是语义化
+/// 版本而非构建号，构建号在括号里的 `build NNNN`；此时 build 取构建号（与 GitHub tag
+/// bNNNN 对应），语义化版本保留在 line 里展示。旧格式 `version: 5412 (deadbeef)` 不变。
 pub(crate) fn parse_version_line(text: &str) -> Option<ParsedVersion> {
     let line = text.lines().map(str::trim).find(|line| {
         let lower = line.to_ascii_lowercase();
@@ -465,23 +468,59 @@ pub(crate) fn parse_version_line(text: &str) -> Option<ParsedVersion> {
     let lower = line.to_ascii_lowercase();
     let key_len = if lower.starts_with("build:") { 6 } else { 8 };
     let rest = line[key_len..].trim();
-    let build = rest
+    let first = rest
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_end_matches(',')
         .to_string();
-    if build.is_empty() {
+    if first.is_empty() {
         return None;
     }
-    let commit = rest
-        .find('(')
-        .and_then(|start| {
-            rest[start + 1..]
-                .find(')')
-                .map(|end| rest[start + 1..start + 1 + end].to_string())
-        })
-        .unwrap_or_default();
+    let paren = rest.find('(').and_then(|start| {
+        rest[start + 1..]
+            .find(')')
+            .map(|end| rest[start + 1..start + 1 + end].to_string())
+    });
+    // 括号内形如 `build 12939, commit xxx`：提取构建号作为 build。
+    let inner_build = paren.as_deref().and_then(|inner| {
+        let lower = inner.to_ascii_lowercase();
+        let idx = lower.find("build")?;
+        let digits: String = inner[idx + 5..]
+            .trim_start_matches([':', ' '])
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            None
+        } else {
+            Some(digits)
+        }
+    });
+    let (build, commit) = match inner_build {
+        Some(number) => {
+            let commit = paren
+                .as_deref()
+                .and_then(|inner| {
+                    let lower = inner.to_ascii_lowercase();
+                    let idx = lower.find("commit")?;
+                    let token = inner[idx + 6..]
+                        .trim_start_matches([':', ' '])
+                        .split([',', ' '])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if token.is_empty() {
+                        None
+                    } else {
+                        Some(token.to_string())
+                    }
+                })
+                .unwrap_or_default();
+            (number, commit)
+        }
+        None => (first, paren.unwrap_or_default()),
+    };
     Some(ParsedVersion {
         build,
         commit,

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { useI18n, type MessageKey } from '../i18n';
-import { fileBaseName, meaningfulFolderName, pathKey } from '../lib/runtimeUtils';
+import { fileBaseName, formatBuildLabel, meaningfulFolderName, pathKey } from '../lib/runtimeUtils';
 import { Button } from './Button';
 import type { AddRuntimeInput, RuntimeSourceInput, UpdateRuntimeInput } from '../hooks/useRuntimes';
 import type {
@@ -414,7 +414,9 @@ export function RuntimeDialog({
           {!scanning && root && auto && (
             <div className="runtime-scan-ok">
               {t('runtimeDialog.found', { name: fileBaseName(auto) })}
-              {probe?.build ? ` · ${t('runtimeDialog.probed', { build: probe.build })}` : ''}
+              {probe?.build
+                ? ` · ${t('runtimeDialog.probed', { build: formatBuildLabel(probe.build) })}`
+                : ''}
             </div>
           )}
 
@@ -437,7 +439,7 @@ export function RuntimeDialog({
             <div className="runtime-dir-row">
               <span className="runtime-note" title={probe?.version_line || undefined}>
                 {t('runtimeDialog.localVersionValue', {
-                  value: probe?.build ? probe.build : t('versions.buildUnknown'),
+                  value: probe?.build ? formatBuildLabel(probe.build) : t('versions.buildUnknown'),
                 })}
               </span>
               <Button
