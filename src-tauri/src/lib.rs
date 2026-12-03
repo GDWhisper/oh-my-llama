@@ -526,6 +526,7 @@ async fn resolve_close_choice(
     app: AppHandle,
     minimize: bool,
     remember: bool,
+    force: Option<bool>,
 ) -> Result<(), String> {
     if remember {
         let app_data = resolve_app_data()?;
@@ -539,6 +540,12 @@ async fn resolve_close_choice(
             emit_window_visible(&app, false);
         }
     } else {
+        if !force.unwrap_or(false) && sources::runtime_task_active() {
+            show_main_window(&app);
+            let _ = app.emit("runtime-task-exit-prompt", ());
+            return Ok(());
+        }
+        sources::stop_runtime_install_for_exit().await;
         let _ = stop_server_inner(&app).await;
         app.exit(0);
     }
@@ -1036,7 +1043,9 @@ pub fn run() {
             sources::list_source_releases,
             sources::check_runtime_update,
             sources::install_runtime,
+            sources::update_runtime_version,
             sources::cancel_runtime_install,
+            sources::set_runtime_queue_active,
             sources::get_github_auth_status,
             sources::set_github_auto_authorize,
             sources::ensure_github_auto_auth,
@@ -1046,6 +1055,7 @@ pub fn run() {
             sources::check_github_auth
         ])
         .setup(|app| {
+            sources::recover_interrupted_install();
             // ── 系统托盘 ────────────────────────────────────────────────
             // 左键单击 = 显示主窗口；右键 = 菜单（显示主窗口 / 阻止休眠子菜单 /
             // 性能监控 / 退出）。菜单文案的 i18n 真源在前端，启动后由 set_tray_labels
@@ -1098,7 +1108,7 @@ pub fn run() {
                                 eprintln!("[keep-awake] 无法解析托盘时长项 ID: {id}");
                             }
                         }
-                        id if id == TRAY_ID_QUIT => graceful_exit(app),
+                        id if id == TRAY_ID_QUIT => request_app_exit(app),
                         _ => {}
                     }
                     // muda 在派发事件前已自行翻转被点项的原生勾选。无论 set_manual 成功、
@@ -1181,7 +1191,7 @@ pub fn run() {
                         let _ = window.hide();
                         emit_window_visible(app, false);
                     }
-                    Some(false) => graceful_exit(app),
+                    Some(false) => request_app_exit(app),
                     None => {
                         let _ = app.emit("window-close-prompt", ());
                     }
@@ -1437,12 +1447,24 @@ fn main_window_hwnd(_app: &AppHandle) -> Option<isize> {
     None
 }
 
+// 退出请求先检查后台运行时任务；有任务时唤起主窗并交前端二次确认。
+// 仅限主线程/事件循环上下文调用（托盘菜单、窗口关闭事件）。
+fn request_app_exit(app: &AppHandle) {
+    if sources::runtime_task_active() {
+        show_main_window(app);
+        let _ = app.emit("runtime-task-exit-prompt", ());
+    } else {
+        graceful_exit(app);
+    }
+}
+
 // 唯一退出路径：先停受管服务再退出（与旧 tauri://close-requested 行为一致）。
 // 停服失败不阻断退出：进程都要结束了，状态刷不回前端无意义。
 // 仅限主线程/事件循环上下文调用（托盘菜单、窗口关闭事件）。async 命令跑在
 // tokio worker 上，禁止调用本函数——须直接 `stop_server_inner(&app).await`
 // 后再 app.exit，否则 block_on 嵌套 runtime 触发 tokio panic（2026-09-03 实测）。
 fn graceful_exit(app: &AppHandle) {
+    tauri::async_runtime::block_on(sources::stop_runtime_install_for_exit());
     let _ = tauri::async_runtime::block_on(stop_server_inner(app));
     app.exit(0);
 }
@@ -1477,6 +1499,9 @@ fn configs_path(app_data: &std::path::Path) -> std::path::PathBuf {
     app_data.join("OhMyLlama").join("configs.toml")
 }
 
+/// 所有 configs.toml 读-改-写命令共用此锁，避免并发保存互相覆盖。
+pub(crate) static CONFIG_STORE_LOCK: Mutex<()> = Mutex::new(());
+
 fn load_store(path: &std::path::Path) -> ConfigStore {
     if path.exists() {
         if let Ok(text) = std::fs::read_to_string(path) {
@@ -1505,11 +1530,33 @@ pub(crate) fn named_config_server_paths() -> Vec<(String, String)> {
 }
 
 fn save_store(path: &std::path::Path, store: &ConfigStore) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
-    }
+    let parent = path.parent().ok_or_else(|| "配置路径无效。".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败: {err}"))?;
     let text = toml::to_string(store).map_err(|err| format!("序列化配置失败: {err}"))?;
-    std::fs::write(path, text).map_err(|err| format!("写入配置失败: {err}"))?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "configs.toml".to_string());
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut file = std::fs::File::create(&tmp)?;
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入配置临时文件失败: {err}"));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换配置文件失败: {err}"));
+    }
     Ok(())
 }
 
@@ -1554,6 +1601,9 @@ async fn get_default_config(_app: AppHandle) -> Result<ServerConfig, String> {
 async fn get_configs_state(_app: AppHandle) -> Result<ConfigsState, String> {
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let legacy_missing = !path.exists();
     let mut store = load_store(&path);
     // 首次升级：命名配置库尚不存在，但旧版单配置文件里有用户既有配置 →
@@ -1592,6 +1642,9 @@ async fn save_named_config(
     }
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_store(&path);
     store.configs.insert(name, config);
     save_store(&path, &store)
@@ -1604,6 +1657,9 @@ async fn delete_named_config(_app: AppHandle, name: String) -> Result<(), String
     }
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_store(&path);
     store.configs.remove(&name);
     if store.active == name {
@@ -1616,6 +1672,9 @@ async fn delete_named_config(_app: AppHandle, name: String) -> Result<(), String
 async fn set_active(_app: AppHandle, name: String) -> Result<(), String> {
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_store(&path);
     if name != "default" && !store.configs.contains_key(&name) {
         return Err(format!("未知配置：{name}"));
@@ -1632,6 +1691,9 @@ async fn rename_named_config(
 ) -> Result<(), String> {
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_store(&path);
     rename_named_config_in_store(&mut store, &old_name, &new_name)?;
     save_store(&path, &store)
@@ -1723,6 +1785,9 @@ async fn migrate_runtime_configs(
     }
     let app_data = resolve_app_data()?;
     let path = configs_path(&app_data);
+    let _guard = CONFIG_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut store = load_configs_store_checked(&path)?;
     let updated = migrate_configs_in_store(&mut store, &from_exe_path, to_trimmed);
     if !updated.is_empty() {
@@ -1884,15 +1949,26 @@ fn stop_grace_addr(status: &ServerStatus) -> (&str, u16) {
     }
 }
 
-/// 供 `runtimes::remove_runtime` 查询当前受管服务进程的启动程序路径；未在管或进程已死时返回 None。
-pub(crate) async fn running_managed_server_exe(app: &AppHandle) -> Option<String> {
-    let state = app.state::<tauri::async_runtime::Mutex<ServerStatus>>();
-    let status = state.lock().await;
+fn running_managed_server_exe_from_status(status: &ServerStatus) -> Option<String> {
     if status.managed && is_process_running(status.pid) && !status.exe_path.trim().is_empty() {
         Some(status.exe_path.clone())
     } else {
         None
     }
+}
+
+/// 供 `runtimes::remove_runtime` 查询当前受管服务进程的启动程序路径；未在管或进程已死时返回 None。
+pub(crate) async fn running_managed_server_exe(app: &AppHandle) -> Option<String> {
+    let state = app.state::<tauri::async_runtime::Mutex<ServerStatus>>();
+    let status = state.lock().await;
+    running_managed_server_exe_from_status(&status)
+}
+
+/// `spawn_blocking` 内不能 await；提交切换前用阻塞锁重新读取运行状态。
+pub(crate) fn running_managed_server_exe_blocking(app: &AppHandle) -> Option<String> {
+    let state = app.state::<tauri::async_runtime::Mutex<ServerStatus>>();
+    let status = state.blocking_lock();
+    running_managed_server_exe_from_status(&status)
 }
 
 #[tauri::command]
@@ -2076,6 +2152,7 @@ fn build_server_args(config: &ServerConfig) -> Vec<String> {
 
 #[tauri::command]
 async fn start_server(app: AppHandle, config: ServerConfig) -> Result<ServerStatus, String> {
+    let server_start_guard = sources::try_begin_server_start()?;
     // 先取锁做前置校验，校验后即释放——避免后续耗时的就绪轮询长期占用状态锁，
     // 否则会阻塞 get_status 的 1.5s 轮询、导致 UI 卡顿。
     // 守卫条件是「受管且进程仍存活」而非「running && managed」：模型加载期间 running
@@ -2182,6 +2259,7 @@ async fn start_server(app: AppHandle, config: ServerConfig) -> Result<ServerStat
         status.started_host = config.host.clone();
         status.started_port = config.port;
     }
+    drop(server_start_guard);
     // 新进程 = 新的测量窗口：清零推理性能累计（perf.rs）。
     reset_perf(&app);
     // 新进程 = 新的运行日志文件：此后所有日志行（含子进程原样输出）逐行同步落盘，
@@ -3021,7 +3099,7 @@ fn clear_stop_grace() {
 static PROCESS_PROBE_SYS: LazyLock<std::sync::Mutex<System>> =
     LazyLock::new(|| std::sync::Mutex::new(System::new()));
 
-fn is_process_running(pid: Option<u32>) -> bool {
+pub(crate) fn is_process_running(pid: Option<u32>) -> bool {
     let Some(pid) = pid else {
         return false;
     };
@@ -6036,8 +6114,8 @@ version: 5412 (deadbeef)\n";
         use crate::sources::{
             acquire_update_check, asset_matches_custom_zip, compare_release_status,
             fetch_latest_release_with_loader, normalize_update_channel, release_matches_channel,
-            release_view, release_views, resolve_source, update_channel_for_release, GhAsset,
-            GhRelease,
+            release_view, release_views, resolve_source, select_update_asset,
+            update_channel_for_release, GhAsset, GhRelease,
         };
 
         assert_eq!(
@@ -6283,6 +6361,111 @@ version: 5412 (deadbeef)\n";
         assert_eq!(custom_views.len(), 1);
         assert!(custom_views[0].assets.is_empty());
 
+        let current = RuntimeEntry {
+            id: "current".into(),
+            name: "Current".into(),
+            family: "llama.cpp".into(),
+            kind: "fork".into(),
+            root: "/runtimes/current".into(),
+            exe: "llama-server".into(),
+            managed: true,
+            build: "5000".into(),
+            version_line: String::new(),
+            commit: String::new(),
+            backend: "CUDA 12.4".into(),
+            update_channel: "stable".into(),
+            source: Some(RuntimeSource {
+                kind: "github".into(),
+                repo: "custom/fork".into(),
+                tag: "b5000".into(),
+                url: "https://github.com/custom/fork/releases/download/b5000/my-fork-b5000-cuda-12.4.zip"
+                    .into(),
+            }),
+            added_at: 1,
+        };
+        let update_release = GhRelease {
+            tag_name: "b5001".into(),
+            name: Some("b5001".into()),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "my-fork-b5001-cpu.zip".into(),
+                    size: 1,
+                    browser_download_url: "https://github.com/custom/fork/releases/download/b5001/my-fork-b5001-cpu.zip".into(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-cuda-12.4.zip".into(),
+                    size: 1,
+                    browser_download_url: "https://github.com/custom/fork/releases/download/b5001/my-fork-b5001-cuda-12.4.zip".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            select_update_asset(&current, &custom, &update_release)
+                .unwrap()
+                .name,
+            "my-fork-b5001-cuda-12.4.zip"
+        );
+
+        // 只有 backend 信息时也必须精确匹配，不能静默落到列表中的其它包。
+        let mut backend_only = current.clone();
+        backend_only.source = None;
+        assert_eq!(
+            select_update_asset(&backend_only, &custom, &update_release)
+                .unwrap()
+                .name,
+            "my-fork-b5001-cuda-12.4.zip"
+        );
+        let mut missing_backend = update_release.clone();
+        missing_backend
+            .assets
+            .retain(|asset| !asset.name.contains("cuda"));
+        assert!(select_update_asset(&backend_only, &custom, &missing_backend).is_err());
+
+        let ambiguous_cpu_release = GhRelease {
+            tag_name: "b5001".into(),
+            name: Some("b5001".into()),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![
+                GhAsset {
+                    name: "my-fork-b5001-cpu-avx512.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+                GhAsset {
+                    name: "my-fork-b5001-cpu-avx2.zip".into(),
+                    size: 1,
+                    browser_download_url: String::new(),
+                },
+            ],
+        };
+        assert!(select_update_asset(&backend_only, &custom, &ambiguous_cpu_release).is_err());
+
+        // label 已包含指令集时不能退回仅匹配 backend，否则 AVX2 会被误升级为 AVX512。
+        let mut avx2_current = current.clone();
+        avx2_current.source.as_mut().unwrap().url =
+            "https://github.com/custom/fork/releases/download/b5000/my-fork-b5000-cuda-12.4-avx2.zip"
+                .into();
+        let avx512_release = GhRelease {
+            tag_name: "b5001".into(),
+            name: Some("b5001".into()),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets: vec![GhAsset {
+                name: "my-fork-b5001-cuda-12.4-avx512.zip".into(),
+                size: 1,
+                browser_download_url:
+                    "https://github.com/custom/fork/releases/download/b5001/my-fork-b5001-cuda-12.4-avx512.zip"
+                        .into(),
+            }],
+        };
+        assert!(select_update_asset(&avx2_current, &custom, &avx512_release).is_err());
+
         // 验证编辑时同步写入自定义 source 与 probe 快照，以及传入 None 时清空 source。
         let dir = test_temp_dir("custom_source_update");
         std::fs::create_dir_all(&dir).unwrap();
@@ -6359,5 +6542,574 @@ version: 5412 (deadbeef)\n";
         assert!(cleared_entry.source.is_none());
         assert_eq!(cleared_entry.update_channel, "stable");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_install_cancellation_is_not_lost_before_slot_begin() {
+        use crate::sources::InstallState;
+        use std::sync::atomic::Ordering;
+
+        let mut state = InstallState::default();
+        state.cancel(Some("task-a")).unwrap();
+        assert!(state.begin("task-a").is_err());
+        assert!(!state.has_active());
+
+        let slot = state.begin("task-b").unwrap();
+        state.cancel(Some("task-b")).unwrap();
+        assert!(slot.cancel.load(Ordering::Relaxed));
+        slot.committing.store(true, Ordering::Relaxed);
+        assert!(state.cancel(Some("task-b")).is_err());
+        state.finish("task-b");
+        assert!(!state.has_active());
+
+        state.begin_exit();
+        assert!(state.begin("task-c").is_err());
+    }
+
+    #[test]
+    fn runtime_update_target_revalidation_checks_identity_fields() {
+        use crate::runtimes::{RuntimeEntry, RuntimeSource};
+        use crate::sources::runtime_update_target_matches;
+
+        let expected = RuntimeEntry {
+            id: "runtime".into(),
+            name: "Runtime".into(),
+            family: "llama.cpp".into(),
+            kind: "fork".into(),
+            root: "/runtimes/current".into(),
+            exe: "llama-server".into(),
+            managed: true,
+            build: "5000".into(),
+            version_line: String::new(),
+            commit: String::new(),
+            backend: "CUDA".into(),
+            update_channel: "stable".into(),
+            source: Some(RuntimeSource {
+                kind: "github".into(),
+                repo: "custom/fork".into(),
+                tag: "b5000".into(),
+                url: "https://github.com/custom/fork/releases/download/b5000/pkg.zip".into(),
+            }),
+            added_at: 1,
+        };
+        assert!(runtime_update_target_matches(&expected, &expected));
+
+        let mut renamed = expected.clone();
+        renamed.name = "Renamed".into();
+        assert!(!runtime_update_target_matches(&renamed, &expected));
+
+        let mut changed_kind = expected.clone();
+        changed_kind.kind = "official".into();
+        assert!(!runtime_update_target_matches(&changed_kind, &expected));
+
+        let mut changed_backend = expected.clone();
+        changed_backend.backend = "Vulkan".into();
+        assert!(!runtime_update_target_matches(&changed_backend, &expected));
+
+        let mut moved = expected.clone();
+        moved.root = "/runtimes/moved".into();
+        assert!(!runtime_update_target_matches(&moved, &expected));
+
+        let mut changed_exe = expected.clone();
+        changed_exe.exe = "llama-serve".into();
+        assert!(!runtime_update_target_matches(&changed_exe, &expected));
+
+        let mut changed_source = expected.clone();
+        changed_source.source.as_mut().unwrap().repo = "other/fork".into();
+        assert!(!runtime_update_target_matches(&changed_source, &expected));
+
+        let mut changed_channel = expected.clone();
+        changed_channel.update_channel = "prerelease".into();
+        assert!(!runtime_update_target_matches(&changed_channel, &expected));
+
+        let mut changed_managed = expected.clone();
+        changed_managed.managed = false;
+        assert!(!runtime_update_target_matches(&changed_managed, &expected));
+    }
+
+    #[test]
+    fn overlay_files_replaces_same_names_and_keeps_user_files() {
+        use crate::sources::overlay_files;
+
+        let dir = test_temp_dir("overlay");
+        let root = dir.join("rt");
+        let staging = dir.join("staging");
+        let backup = dir.join("backup");
+        // 版本目录：exe 将被覆盖，user-dll 是用户手动放置的文件，包里没有。
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/llama-server.exe"), b"old-exe").unwrap();
+        std::fs::write(root.join("user-dll.dll"), b"user").unwrap();
+        // 新包：覆盖 exe，新增 ggml.dll。
+        std::fs::create_dir_all(staging.join("bin")).unwrap();
+        std::fs::write(staging.join("bin/llama-server.exe"), b"new-exe").unwrap();
+        std::fs::write(staging.join("ggml.dll"), b"new-dll").unwrap();
+
+        overlay_files(&staging, &root, &backup).unwrap();
+
+        let read = |path: &std::path::Path| std::fs::read(path).unwrap();
+        // 同名文件被新版本替换。
+        assert_eq!(read(&root.join("bin/llama-server.exe")), b"new-exe");
+        // 包里没有的文件（用户手动放置）保持不动。
+        assert_eq!(read(&root.join("user-dll.dll")), b"user");
+        // 包里新增的文件被放入。
+        assert_eq!(read(&root.join("ggml.dll")), b"new-dll");
+        // 被覆盖的旧文件保存在备份目录，相对路径保持一致。
+        assert_eq!(read(&backup.join("bin/llama-server.exe")), b"old-exe");
+    }
+
+    #[test]
+    fn undo_overlay_restores_previous_files() {
+        use crate::sources::overlay_files;
+        use crate::sources::undo_overlay;
+
+        let dir = test_temp_dir("undo-overlay");
+        let root = dir.join("rt");
+        let staging = dir.join("staging");
+        let backup = dir.join("backup");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/llama-server.exe"), b"old-exe").unwrap();
+        std::fs::write(root.join("user-dll.dll"), b"user").unwrap();
+        std::fs::create_dir_all(staging.join("bin")).unwrap();
+        std::fs::write(staging.join("bin/llama-server.exe"), b"new-exe").unwrap();
+        std::fs::write(staging.join("ggml.dll"), b"new-dll").unwrap();
+        overlay_files(&staging, &root, &backup).unwrap();
+
+        undo_overlay(&root, &backup).unwrap();
+
+        let read = |path: &std::path::Path| std::fs::read(path).unwrap();
+        // 被覆盖的旧文件回到原位。
+        assert_eq!(read(&root.join("bin/llama-server.exe")), b"old-exe");
+        // 用户手动放置的文件不受影响。
+        assert_eq!(read(&root.join("user-dll.dll")), b"user");
+        // 包里新增的文件（旧版没有、无备份）留在目录里，与旧版共存不影响运行。
+        assert_eq!(read(&root.join("ggml.dll")), b"new-dll");
+    }
+
+    #[test]
+    fn undo_overlay_is_repeatable_and_never_touches_unbacked_files() {
+        use crate::sources::overlay_files;
+        use crate::sources::undo_overlay;
+
+        let dir = test_temp_dir("undo-repeat");
+        let root = dir.join("rt");
+        let staging = dir.join("staging");
+        let backup = dir.join("backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("llama-server.exe"), b"old-exe").unwrap();
+        // 用户手动放置的文件：包里没有、备份里也不会有，重复还原绝不能碰它。
+        std::fs::write(root.join("notes.txt"), b"user").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"new-exe").unwrap();
+        overlay_files(&staging, &root, &backup).unwrap();
+
+        // 崩溃恢复可能反复执行：第二次调用时备份已被消耗，结果必须与第一次一致。
+        undo_overlay(&root, &backup).unwrap();
+        undo_overlay(&root, &backup).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"old-exe"
+        );
+        assert_eq!(std::fs::read(root.join("notes.txt")).unwrap(), b"user");
+
+        // 覆盖尚未开始（备份目录不存在）时崩溃：还原是无害空操作。
+        let fresh = test_temp_dir("undo-fresh");
+        let fresh_root = fresh.join("rt");
+        std::fs::create_dir_all(&fresh_root).unwrap();
+        std::fs::write(fresh_root.join("llama-server.exe"), b"old-exe").unwrap();
+        undo_overlay(&fresh_root, &fresh.join("no-backup")).unwrap();
+        assert_eq!(
+            std::fs::read(fresh_root.join("llama-server.exe")).unwrap(),
+            b"old-exe"
+        );
+    }
+
+    #[test]
+    fn recover_in_place_update_restores_when_not_registered() {
+        use crate::sources::{
+            overlay_files, recover_in_place_update_journal, InPlaceUpdateJournal,
+        };
+
+        let dir = test_temp_dir("recover-unregistered");
+        let temp = dir.join(".oh-my-llama-install-1-2");
+        let root = dir.join("rt");
+        let staging = temp.join("staging");
+        let backup = temp.join("overlay-backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("llama-server.exe"), b"old-exe").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"new-exe").unwrap();
+        overlay_files(&staging, &root, &backup).unwrap();
+
+        let journal = InPlaceUpdateJournal {
+            target_root: crate::runtimes::display_path(&root),
+            backup_dir: crate::runtimes::display_path(&backup),
+            registered: false,
+            runtime_id: String::new(),
+            target_tag: String::new(),
+        };
+        recover_in_place_update_journal(&dir, &temp, &journal).unwrap();
+        // 登记未保存：旧文件还原，整个临时目录（含备份）被清理。
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"old-exe"
+        );
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn recover_in_place_update_registered_only_cleans_up() {
+        use crate::sources::{
+            overlay_files, recover_in_place_update_journal, InPlaceUpdateJournal,
+        };
+
+        let dir = test_temp_dir("recover-registered");
+        let temp = dir.join(".oh-my-llama-install-1-2");
+        let root = dir.join("rt");
+        let staging = temp.join("staging");
+        let backup = temp.join("overlay-backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("llama-server.exe"), b"old-exe").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"new-exe").unwrap();
+        overlay_files(&staging, &root, &backup).unwrap();
+
+        let journal = InPlaceUpdateJournal {
+            target_root: crate::runtimes::display_path(&root),
+            backup_dir: crate::runtimes::display_path(&backup),
+            registered: true,
+            runtime_id: String::new(),
+            target_tag: String::new(),
+        };
+        recover_in_place_update_journal(&dir, &temp, &journal).unwrap();
+        // 登记已保存：新版文件保持不动，只清理现场，绝不回退成「文件旧、登记新」。
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"new-exe"
+        );
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn recover_in_place_update_rejects_backup_outside_temp() {
+        use crate::sources::{recover_in_place_update_journal, InPlaceUpdateJournal};
+
+        let dir = test_temp_dir("recover-bad-backup");
+        let temp = dir.join(".oh-my-llama-install-1-2");
+        let root = dir.join("rt");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("llama-server.exe"), b"old-exe").unwrap();
+        // 备份目录不在临时目录内：日志被篡改时拒绝按任意路径搬文件，现场保留。
+        let outside = dir.join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("llama-server.exe"), b"planted").unwrap();
+        let journal = InPlaceUpdateJournal {
+            target_root: crate::runtimes::display_path(&root),
+            backup_dir: crate::runtimes::display_path(&outside),
+            registered: false,
+            runtime_id: String::new(),
+            target_tag: String::new(),
+        };
+        assert!(recover_in_place_update_journal(&dir, &temp, &journal).is_err());
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"old-exe"
+        );
+        assert!(temp.exists());
+    }
+
+    /// 构造「覆盖已完成」的现场：root 里是新版文件，backup 里是旧版，返回 (root, temp, backup)。
+    fn inplace_overlay_scene(
+        label: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use crate::sources::overlay_files;
+
+        let dir = test_temp_dir(label);
+        let temp = dir.join(".oh-my-llama-install-1-2");
+        let root = dir.join("rt");
+        let staging = temp.join("staging");
+        let backup = temp.join("overlay-backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("llama-server.exe"), b"old-exe").unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"new-exe").unwrap();
+        overlay_files(&staging, &root, &backup).unwrap();
+        (root, temp, backup)
+    }
+
+    fn inplace_journal(
+        root: &std::path::Path,
+        backup: &std::path::Path,
+        runtime_id: &str,
+        target_tag: &str,
+    ) -> crate::sources::InPlaceUpdateJournal {
+        crate::sources::InPlaceUpdateJournal {
+            target_root: crate::runtimes::display_path(root),
+            backup_dir: crate::runtimes::display_path(backup),
+            registered: false,
+            runtime_id: runtime_id.to_string(),
+            target_tag: target_tag.to_string(),
+        }
+    }
+
+    fn write_runtime_store_with_tag(app_data: &std::path::Path, tag: &str) {
+        use crate::runtimes::{save_store, store_path, RuntimeEntry, RuntimeSource, RuntimeStore};
+
+        let mut store = RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "rt1".into(),
+            name: "test".into(),
+            family: "llama.cpp".into(),
+            kind: "official".into(),
+            root: "C:/unused".into(),
+            exe: "llama-server.exe".into(),
+            managed: true,
+            build: String::new(),
+            version_line: String::new(),
+            commit: String::new(),
+            backend: String::new(),
+            update_channel: "stable".into(),
+            source: Some(RuntimeSource {
+                kind: "github".into(),
+                repo: "ggml-org/llama.cpp".into(),
+                tag: tag.into(),
+                url: String::new(),
+            }),
+            added_at: 1,
+        });
+        save_store(&store_path(app_data), &store).unwrap();
+    }
+
+    #[test]
+    fn recover_in_place_update_store_tag_new_skips_rollback() {
+        use crate::sources::recover_in_place_update_journal;
+
+        // save_store 成功后、registered 标记落盘前崩溃：清单已是新 tag，
+        // 恢复必须识别「登记已保存」，只清理不回退，否则文件旧登记新且永久卡死更新。
+        let (root, temp, backup) = inplace_overlay_scene("recover-tag-new");
+        let app_data = temp.parent().unwrap().to_path_buf();
+        write_runtime_store_with_tag(&app_data, "b13000");
+        let journal = inplace_journal(&root, &backup, "rt1", "b13000");
+        recover_in_place_update_journal(&app_data, &temp, &journal).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"new-exe"
+        );
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn recover_in_place_update_store_tag_old_restores_files() {
+        use crate::sources::recover_in_place_update_journal;
+
+        // 清单仍是旧 tag：登记未保存，恢复必须还原旧文件。
+        let (root, temp, backup) = inplace_overlay_scene("recover-tag-old");
+        let app_data = temp.parent().unwrap().to_path_buf();
+        write_runtime_store_with_tag(&app_data, "b12921");
+        let journal = inplace_journal(&root, &backup, "rt1", "b13000");
+        recover_in_place_update_journal(&app_data, &temp, &journal).unwrap();
+        assert_eq!(
+            std::fs::read(root.join("llama-server.exe")).unwrap(),
+            b"old-exe"
+        );
+        assert!(!temp.exists());
+    }
+
+    #[test]
+    fn overlay_files_failure_restores_backed_up_files() {
+        use crate::sources::overlay_files;
+
+        let dir = test_temp_dir("overlay-fail");
+        let root = dir.join("rt");
+        let staging = dir.join("staging");
+        let backup = dir.join("backup");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"old-a").unwrap();
+        // b.txt 在目标里是同名目录：覆盖到它时必然失败，触发自动还原。
+        std::fs::create_dir_all(root.join("b.txt")).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("a.txt"), b"new-a").unwrap();
+        std::fs::write(staging.join("b.txt"), b"new-b").unwrap();
+
+        let failure = overlay_files(&staging, &root, &backup).unwrap_err();
+        assert!(failure.restored);
+        // 已备份的旧文件被还原；用户目录结构不受影响。
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"old-a");
+        assert!(root.join("b.txt").is_dir());
+    }
+
+    #[test]
+    fn mark_in_place_registered_roundtrip_and_idempotent() {
+        use crate::sources::{mark_in_place_registered, write_in_place_update_journal};
+
+        let dir = test_temp_dir("mark-registered");
+        let temp = dir.join(".oh-my-llama-install-1-2");
+        let root = dir.join("rt");
+        let backup = temp.join("overlay-backup");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        write_in_place_update_journal(&dir, &temp, &root, &backup, "rt1", "b13000").unwrap();
+
+        mark_in_place_registered(&dir).unwrap();
+        // 重复标记幂等。
+        mark_in_place_registered(&dir).unwrap();
+
+        let journal_path = dir.join("OhMyLlama").join("runtime-install.journal");
+        let text = std::fs::read_to_string(&journal_path).unwrap();
+        let last: serde_json::Value = text
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .unwrap();
+        assert_eq!(last["in_place"]["registered"], true);
+        assert_eq!(last["in_place"]["runtime_id"], "rt1");
+        assert_eq!(last["in_place"]["target_tag"], "b13000");
+        // 前一行（registered=false）仍可解析，恢复侧倒序读取口径自洽。
+        let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(first["in_place"]["registered"], false);
+    }
+
+    #[test]
+    fn refresh_runtime_after_inplace_update_keeps_identity_and_updates_version() {
+        use crate::runtimes::{
+            refresh_runtime_after_inplace_update, InPlaceVersionInfo, RuntimeEntry, RuntimeSource,
+        };
+
+        let mut store = crate::runtimes::RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "rt1".into(),
+            name: "llama.cpp b12921 · CUDA 12.4".into(),
+            family: "llama.cpp".into(),
+            kind: "official".into(),
+            root: "C:/runtimes/llama-b12921-bin-win-cuda-12.4-x64".into(),
+            exe: "llama-server.exe".into(),
+            managed: true,
+            build: "12921".into(),
+            version_line: "version: 12921 (aaa)".into(),
+            commit: "aaa".into(),
+            backend: "CUDA 12.4".into(),
+            update_channel: "prerelease".into(),
+            source: Some(RuntimeSource {
+                kind: "github".into(),
+                repo: "ggml-org/llama.cpp".into(),
+                tag: "b12921".into(),
+                url: "https://github.com/ggml-org/llama.cpp/releases/download/b12921/a.zip".into(),
+            }),
+            added_at: 1,
+        });
+
+        let new_source = RuntimeSource {
+            kind: "github".into(),
+            repo: "ggml-org/llama.cpp".into(),
+            tag: "b13000".into(),
+            url: "https://github.com/ggml-org/llama.cpp/releases/download/b13000/a.zip".into(),
+        };
+        let updated = refresh_runtime_after_inplace_update(
+            &mut store,
+            "rt1",
+            &InPlaceVersionInfo {
+                build: "13000".into(),
+                commit: "bbb".into(),
+                version_line: "version: 13000 (bbb)".into(),
+                backend: "CUDA 12.4".into(),
+                update_channel: "prerelease".into(),
+                source: new_source.clone(),
+                name: "llama.cpp b13000 · CUDA 12.4".into(),
+            },
+        )
+        .unwrap();
+
+        // 目录、启动程序、id 不变——配置引用的路径因此无需迁移。
+        assert_eq!(
+            updated.root,
+            "C:/runtimes/llama-b12921-bin-win-cuda-12.4-x64"
+        );
+        assert_eq!(updated.exe, "llama-server.exe");
+        assert_eq!(updated.id, "rt1");
+        assert!(updated.managed);
+        // 版本信息与来源更新为新版。
+        assert_eq!(updated.build, "13000");
+        assert_eq!(updated.commit, "bbb");
+        assert_eq!(updated.version_line, "version: 13000 (bbb)");
+        assert_eq!(updated.source.as_ref().unwrap().tag, "b13000");
+        assert_eq!(updated.name, "llama.cpp b13000 · CUDA 12.4");
+        // 清单里的条目已同步。
+        assert_eq!(store.runtimes[0], updated);
+        // 找不到的 id 报错而不是静默新增。
+        assert!(refresh_runtime_after_inplace_update(
+            &mut store,
+            "missing",
+            &InPlaceVersionInfo {
+                build: String::new(),
+                commit: String::new(),
+                version_line: String::new(),
+                backend: String::new(),
+                update_channel: "stable".into(),
+                source: RuntimeSource::default(),
+                name: String::new(),
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refresh_runtime_after_inplace_update_keeps_manual_name() {
+        use crate::runtimes::{
+            refresh_runtime_after_inplace_update, InPlaceVersionInfo, RuntimeEntry, RuntimeSource,
+        };
+
+        let mut store = crate::runtimes::RuntimeStore::default();
+        store.runtimes.push(RuntimeEntry {
+            id: "rt-manual".into(),
+            name: "我的本地版本".into(),
+            family: "llama.cpp".into(),
+            kind: "custom".into(),
+            root: "D:/tools/llama".into(),
+            exe: "llama-server.exe".into(),
+            managed: false,
+            build: "12921".into(),
+            version_line: "version: 12921 (aaa)".into(),
+            commit: "aaa".into(),
+            backend: "CUDA 12.4".into(),
+            update_channel: "stable".into(),
+            source: Some(RuntimeSource {
+                kind: "github".into(),
+                repo: "ggml-org/llama.cpp".into(),
+                tag: "b12921".into(),
+                url: "https://github.com/ggml-org/llama.cpp/releases/download/b12921/a.zip".into(),
+            }),
+            added_at: 1,
+        });
+
+        let updated = refresh_runtime_after_inplace_update(
+            &mut store,
+            "rt-manual",
+            &InPlaceVersionInfo {
+                build: "13000".into(),
+                commit: "bbb".into(),
+                version_line: "version: 13000 (bbb)".into(),
+                backend: "CUDA 12.4".into(),
+                update_channel: "stable".into(),
+                source: RuntimeSource {
+                    kind: "github".into(),
+                    repo: "ggml-org/llama.cpp".into(),
+                    tag: "b13000".into(),
+                    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13000/a.zip"
+                        .into(),
+                },
+                name: "llama.cpp b13000 · CUDA 12.4".into(),
+            },
+        )
+        .unwrap();
+
+        // 手动登记的版本：用户自定义名称不被自动生成的名称覆盖。
+        assert_eq!(updated.name, "我的本地版本");
+        assert!(!updated.managed);
+        assert_eq!(updated.root, "D:/tools/llama");
+        assert_eq!(updated.exe, "llama-server.exe");
+        // 版本信息与来源照常更新。
+        assert_eq!(updated.build, "13000");
+        assert_eq!(updated.source.as_ref().unwrap().tag, "b13000");
+        assert_eq!(store.runtimes[0], updated);
     }
 }

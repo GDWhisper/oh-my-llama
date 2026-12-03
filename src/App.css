@@ -295,6 +295,12 @@ body {
   gap: 12px;
 }
 
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* 服务控制合并进标题卡片：左侧信息（当前模型 + 预览地址），右侧操作按钮 */
 .header-controls {
   display: flex;
@@ -1217,6 +1223,69 @@ body {
   color: var(--ink-2);
 }
 
+/* 原生 modal 提供焦点约束与 Esc 语义；更新过程中由 onCancel 阻止关闭。 */
+.runtime-update-modal {
+  width: min(460px, 90vw);
+  max-height: 85vh;
+  overflow: auto;
+  color: var(--ink);
+}
+
+.runtime-update-modal:not([open]) {
+  display: none;
+}
+
+.runtime-update-modal[open] {
+  display: flex;
+}
+
+.runtime-update-modal:modal {
+  overscroll-behavior: contain;
+}
+
+.runtime-update-modal::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.runtime-update-modal progress {
+  appearance: none;
+  border: 0 solid;
+  inline-size: 100%;
+  block-size: 8px;
+  overflow: clip;
+  border-radius: 999px;
+  background: var(--line);
+  container-type: inline-size;
+}
+
+.runtime-update-modal progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.runtime-update-modal progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+  transition: inline-size 0.2s ease;
+}
+
+.runtime-update-modal progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
+  transition: inline-size 0.2s ease;
+}
+
+.runtime-update-modal progress:indeterminate::-webkit-progress-value {
+  inline-size: 40%;
+  animation: progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+.runtime-update-modal progress:indeterminate::-moz-progress-bar {
+  inline-size: 40%;
+  animation: progress-indeterminate 1.4s ease-in-out infinite;
+}
+
 .modal-close {
   flex: 0 0 auto;
   width: 26px;
@@ -2007,6 +2076,306 @@ button:disabled {
   color: var(--stop-ink);
   border: 1px solid var(--stop-soft);
   font-size: 13px;
+}
+
+/* 后台运行时任务：版本页悬浮卡、运行页单行提示与页头徽标。 */
+.runtime-task-badge {
+  min-width: 34px;
+  height: 34px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid var(--accent-ring);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.runtime-task-badge:hover {
+  background: var(--accent-ring);
+}
+
+.runtime-task-float {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 45;
+  border: 1px solid var(--header-border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--modal-shadow);
+}
+
+.runtime-task-run {
+  width: min(430px, calc(100vw - 36px));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 8px 14px;
+}
+
+.runtime-task-run-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.runtime-task-run-main > span:first-child {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.runtime-task-run-detail {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-task-pill {
+  max-width: min(520px, calc(100vw - 36px));
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.runtime-task-pill strong {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-task-pill > span:last-child {
+  color: var(--ink-3);
+}
+
+.runtime-task-panel {
+  width: min(400px, calc(100vw - 36px));
+  max-height: min(70vh, 640px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.runtime-task-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.runtime-task-head > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.runtime-task-head > div:first-child > span {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.runtime-task-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.runtime-task-text-btn,
+.runtime-task-icon-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  cursor: pointer;
+}
+
+.runtime-task-text-btn {
+  padding: 2px 0;
+  font-size: 11.5px;
+}
+
+.runtime-task-text-btn:hover,
+.runtime-task-icon-btn:hover {
+  color: var(--accent-ink);
+}
+
+.runtime-task-icon-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.runtime-task-list {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.runtime-task-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.runtime-task-item:last-child {
+  border-bottom: 0;
+}
+
+.runtime-task-item--running {
+  background: var(--accent-soft);
+}
+
+.runtime-task-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.runtime-task-item-title {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.runtime-task-item-title strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-task-item-title span {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.runtime-task-status {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.runtime-task-item--failed .runtime-task-status,
+.runtime-task-item--cancelled .runtime-task-status {
+  color: var(--stop-ink);
+}
+
+.runtime-task-item--succeeded .runtime-task-status {
+  color: var(--ok-ink);
+}
+
+.runtime-task-item-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.runtime-task-progress-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.runtime-task-item progress {
+  appearance: none;
+  inline-size: 100%;
+  block-size: 7px;
+  overflow: clip;
+  border: 0;
+  border-radius: 999px;
+  background: var(--line);
+  container-type: inline-size;
+}
+
+.runtime-task-item progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.runtime-task-item progress::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+  transition: inline-size 0.2s ease;
+}
+
+.runtime-task-item progress::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
+  transition: inline-size 0.2s ease;
+}
+
+.runtime-task-item progress:indeterminate::-webkit-progress-value {
+  inline-size: 40%;
+  animation: progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+.runtime-task-item progress:indeterminate::-moz-progress-bar {
+  inline-size: 40%;
+  animation: progress-indeterminate 1.4s ease-in-out infinite;
+}
+
+.runtime-task-error {
+  color: var(--stop-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.runtime-task-item-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.runtime-task-item-actions .btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 11.5px;
 }
 
 /* 轻量提示（复制成功等）：固定底部居中。自动消失时长只在此处 .toast-progress 定义，

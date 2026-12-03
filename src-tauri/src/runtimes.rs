@@ -1150,6 +1150,42 @@ pub async fn add_runtime(input: AddRuntimeInput) -> Result<RuntimeView, String> 
     .map_err(|err| format!("登记运行时失败：{err}"))?
 }
 
+/// 原地更新后要写回登记的新版信息。
+pub(crate) struct InPlaceVersionInfo {
+    pub build: String,
+    pub commit: String,
+    pub version_line: String,
+    pub backend: String,
+    pub update_channel: String,
+    pub source: RuntimeSource,
+    pub name: String,
+}
+
+/// 原地更新后刷新登记：只改版本信息、来源与名称，id / root / exe / 被哪些配置使用全部不变，
+/// 因此配置里的启动程序路径无需迁移。手动登记的版本（managed: false）保留用户自定义名称。
+/// 返回更新后的条目副本。
+pub(crate) fn refresh_runtime_after_inplace_update(
+    store: &mut RuntimeStore,
+    id: &str,
+    info: &InPlaceVersionInfo,
+) -> Result<RuntimeEntry, String> {
+    let entry = store
+        .runtimes
+        .iter_mut()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| "未找到该版本。".to_string())?;
+    entry.build = info.build.trim().to_string();
+    entry.commit = info.commit.trim().to_string();
+    entry.version_line = info.version_line.trim().to_string();
+    entry.backend = info.backend.trim().to_string();
+    entry.update_channel = normalize_update_channel(&info.update_channel);
+    entry.source = Some(info.source.clone());
+    if entry.managed {
+        entry.name = info.name.trim().to_string();
+    }
+    Ok(entry.clone())
+}
+
 pub(crate) fn update_runtime_in_store(
     store: &mut RuntimeStore,
     input: &UpdateRuntimeInput,

@@ -3,20 +3,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n, type MessageKey } from '../i18n';
-import { listenGuarded } from '../lib/listenGuarded';
+import type { EnqueueRuntimeDownloadInput } from '../hooks/useRuntimeTasks';
 import { fileBaseName, formatBytes } from '../lib/runtimeUtils';
 import { Button } from './Button';
 import { GithubAuthPanel } from './GithubAuthPanel';
 import { KindBadge } from './KindBadge';
 import type { ToastTone } from './Toast';
-import type {
-  InstallRuntimeResult,
-  RuntimeInstallProgress,
-  RuntimeSourcesView,
-  RuntimeView,
-  SourceAsset,
-  SourceRelease,
-} from '../types';
+import type { RuntimeSourcesView, RuntimeView, SourceAsset, SourceRelease } from '../types';
 
 export interface SourceDialogTarget {
   repo: string;
@@ -28,7 +21,7 @@ interface Props {
   runtimes: RuntimeView[];
   initialTarget?: SourceDialogTarget | null;
   onClose: () => void;
-  onInstalled: () => void;
+  onEnqueue: (input: EnqueueRuntimeDownloadInput) => string;
   onPickExisting: () => void;
   showToast: (message: string, tone?: ToastTone) => void;
 }
@@ -91,15 +84,15 @@ function normalizeRepoSlug(raw: string): string {
 
 /**
  * 从内置来源或任意自定义 GitHub 仓库下载 llama.cpp / fork：
- * 展示本机 GPU 推荐后端、按后端分组展示安装包、透出两步透明进度（含 cudart），
- * 并在失败时区分拉取失败与安装失败精准重试。
+ * 展示本机 GPU 推荐后端、按后端分组展示安装包；确认后加入共享下载队列，
+ * 下载、解压与登记进度由版本页任务卡统一呈现。
  */
 export function SourceDialog({
   open,
   runtimes,
   initialTarget = null,
   onClose,
-  onInstalled,
+  onEnqueue,
   onPickExisting,
   showToast,
 }: Props) {
@@ -114,11 +107,8 @@ export function SourceDialog({
   const [parentDir, setParentDir] = useState('');
   const [loadingSources, setLoadingSources] = useState(false);
   const [loadingReleases, setLoadingReleases] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [progress, setProgress] = useState<RuntimeInstallProgress | null>(null);
   const [error, setError] = useState('');
-  const [errorKind, setErrorKind] = useState<'sources' | 'releases' | 'install' | null>(null);
+  const [errorKind, setErrorKind] = useState<'sources' | 'releases' | null>(null);
   const [reload, setReload] = useState(0);
   const [sourcesReload, setSourcesReload] = useState(0);
   const preferredTagRef = useRef('');
@@ -138,9 +128,6 @@ export function SourceDialog({
     setTag('');
     setAssetName('');
     setParentDir('');
-    setInstalling(false);
-    setCancelling(false);
-    setProgress(null);
     setError('');
     setErrorKind(null);
     setLoadingSources(true);
@@ -250,32 +237,14 @@ export function SourceDialog({
     };
   }, [open, sourceId, activeCustomRepo, view, reload, t]);
 
-  // 安装进度：StrictMode 双挂载用 listenGuarded，避免残留监听。
-  useEffect(() => {
-    if (!open) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    listenGuarded<RuntimeInstallProgress>(
-      'runtime-install://progress',
-      (payload) => setProgress(payload),
-      () => disposed,
-    ).then((stop) => {
-      if (stop) unlisten = stop;
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [open]);
-
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !installing) onClose();
+      if (event.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, installing, onClose]);
+  }, [open, onClose]);
 
   const currentSource = useMemo(
     () => view?.sources.find((s) => s.id === sourceId) ?? null,
@@ -335,33 +304,10 @@ export function SourceDialog({
     );
   };
 
-  const percent =
-    progress && progress.total > 0 ? Math.min(100, (progress.received / progress.total) * 100) : 0;
-  const barClass =
-    progress?.phase === 'download' && progress.total > 0
-      ? 'progress-bar'
-      : 'progress-bar progress-bar--indeterminate';
-  const stepPrefix =
-    progress && progress.steps > 1
-      ? `${t('source.stepPrefix', { step: progress.step, steps: progress.steps })} · `
-      : '';
-  const phaseLabel =
-    progress?.phase === 'extract'
-      ? `${stepPrefix}${t('source.phase.extract')}`
-      : progress?.phase === 'download'
-        ? progress.total > 0
-          ? `${stepPrefix}${t('source.phase.download')} ${percent.toFixed(0)}%`
-          : `${stepPrefix}${t('source.phase.preparing')}`
-        : t('source.preparing');
-
   const changeRelease = (next: string) => {
     setTag(next);
     const release = releases.find((item) => item.tag === next);
     setAssetName(release ? pickDefaultAsset(release.assets) : '');
-    if (errorKind === 'install') {
-      setError('');
-      setErrorKind(null);
-    }
   };
 
   const pickDir = async () => {
@@ -374,7 +320,6 @@ export function SourceDialog({
   };
 
   const close = () => {
-    if (installing) return;
     onClose();
   };
 
@@ -392,59 +337,24 @@ export function SourceDialog({
     }
   };
 
-  const install = async () => {
-    if (!sourceId || !tag || !assetName || !parentDir) return;
+  const enqueueInstall = () => {
+    if (!sourceId || !tag || !assetName || !parentDir || !selectedAsset) return;
     if (isCustomSource && !activeCustomRepo.trim()) return;
-    setInstalling(true);
-    setCancelling(false);
-    setProgress(null);
-    setError('');
-    setErrorKind(null);
-    try {
-      const result = await invoke<InstallRuntimeResult>('install_runtime', {
-        sourceId: isCustomSource ? null : sourceId,
-        repo: isCustomSource ? activeCustomRepo.trim() : null,
-        tag,
-        assetName,
-        parentDir,
-      });
-      if (result.warning) {
-        showToast(
-          t('versions.downloadedWithWarning', {
-            name: result.runtime.name,
-            warning: result.warning,
-          }),
-          'info',
-        );
-      } else {
-        showToast(t('versions.downloaded', { name: result.runtime.name }), 'success');
-      }
-      onInstalled();
-      onClose();
-    } catch (err) {
-      setError(String(err));
-      setErrorKind('install');
-    } finally {
-      setInstalling(false);
-      setCancelling(false);
-    }
-  };
-
-  const cancelInstall = async () => {
-    setCancelling(true);
-    try {
-      await invoke('cancel_runtime_install');
-    } catch (err) {
-      setError(String(err));
-      setErrorKind('install');
-      setCancelling(false);
-    }
+    onEnqueue({
+      sourceId: isCustomSource ? null : sourceId,
+      repo: isCustomSource ? activeRepoSlug : null,
+      tag,
+      assetName,
+      parentDir,
+      title: currentSource?.name ?? activeRepoSlug,
+      subtitle: `${tag} · ${selectedAsset.label || selectedAsset.name}`,
+    });
+    showToast(t('runtimeTasks.queuedToast'), 'info');
+    onClose();
   };
 
   const handleRetry = () => {
-    if (errorKind === 'install') {
-      void install();
-    } else if (errorKind === 'sources') {
+    if (errorKind === 'sources') {
       setSourcesReload((value) => value + 1);
     } else {
       setReload((value) => value + 1);
@@ -476,7 +386,6 @@ export function SourceDialog({
             type="button"
             className="modal-close"
             aria-label={t('common.close')}
-            disabled={installing}
             onClick={close}
           >
             <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
@@ -525,7 +434,6 @@ export function SourceDialog({
                     key={source.id}
                     type="button"
                     className={`source-card${source.id === sourceId ? ' active' : ''}`}
-                    disabled={installing}
                     onClick={() => setSourceId(source.id)}
                   >
                     <span className="source-card-head">
@@ -541,7 +449,6 @@ export function SourceDialog({
                 <button
                   type="button"
                   className={`source-card source-card--custom${isCustomSource ? ' active' : ''}`}
-                  disabled={installing}
                   onClick={() => setSourceId('custom')}
                 >
                   <span className="source-card-head">
@@ -565,11 +472,10 @@ export function SourceDialog({
                   id="source-custom-repo"
                   className="source-select"
                   value={customRepoInput}
-                  disabled={installing}
                   placeholder={t('source.customPlaceholder')}
                   onChange={(event) => setCustomRepoInput(event.currentTarget.value)}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !installing) {
+                    if (event.key === 'Enter') {
                       event.preventDefault();
                       loadCustomRepo();
                     }
@@ -578,7 +484,7 @@ export function SourceDialog({
                 <Button
                   variant="secondary"
                   type="button"
-                  disabled={installing || loadingReleases}
+                  disabled={loadingReleases}
                   onClick={loadCustomRepo}
                 >
                   {t('source.customLoad')}
@@ -605,7 +511,6 @@ export function SourceDialog({
                   id="source-release"
                   className="source-select"
                   value={tag}
-                  disabled={installing}
                   onChange={(event) => changeRelease(event.currentTarget.value)}
                 >
                   {releases.map((release) => (
@@ -678,14 +583,7 @@ export function SourceDialog({
                                 type="radio"
                                 name="source-asset"
                                 checked={asset.name === assetName}
-                                disabled={installing}
-                                onChange={() => {
-                                  setAssetName(asset.name);
-                                  if (errorKind === 'install') {
-                                    setError('');
-                                    setErrorKind(null);
-                                  }
-                                }}
+                                onChange={() => setAssetName(asset.name)}
                               />
                               <span className="source-asset-main">
                                 <span className="source-asset-label">
@@ -727,7 +625,7 @@ export function SourceDialog({
                   <code className="runtime-dir" title={parentDir || undefined}>
                     {parentDir || t('runtimeDialog.noDir')}
                   </code>
-                  <Button variant="secondary" type="button" disabled={installing} onClick={pickDir}>
+                  <Button variant="secondary" type="button" onClick={pickDir}>
                     {t('source.changeDir')}
                   </Button>
                 </div>
@@ -739,100 +637,42 @@ export function SourceDialog({
           {error && (
             <div className="runtime-scan-warn">
               {error}{' '}
-              {!installing && (
-                <button type="button" className="source-link" onClick={handleRetry}>
-                  {t('source.retry')}
-                </button>
-              )}
+              <button type="button" className="source-link" onClick={handleRetry}>
+                {t('source.retry')}
+              </button>
             </div>
           )}
 
           <GithubAuthPanel
             open={open}
             compact
-            forceExpanded={errorKind === 'releases' || errorKind === 'install'}
-            disabled={installing}
+            forceExpanded={errorKind === 'releases'}
             onAuthorized={() => {
               if (
                 errorKind === 'releases' ||
                 (!loadingReleases && sourceId && releases.length === 0)
               ) {
                 setReload((value) => value + 1);
-              } else if (errorKind === 'install') {
-                setError('');
-                setErrorKind(null);
               }
             }}
             onCleared={() => {
               if (errorKind === 'releases') {
                 setReload((value) => value + 1);
-              } else if (errorKind === 'install') {
-                setError('');
-                setErrorKind(null);
               }
             }}
           />
 
-          {installing && (
-            <div className="source-progress">
-              <div className="source-progress-label">
-                <span>{phaseLabel}</span>
-                {progress && (progress.total > 0 || progress.received > 0) && (
-                  <span>
-                    {progress.total > 0
-                      ? `${formatBytes(progress.received)} / ${formatBytes(progress.total)}`
-                      : formatBytes(progress.received)}
-                  </span>
-                )}
-              </div>
-              {progress?.asset && (
-                <div className="source-progress-asset" title={progress.asset}>
-                  {progress.asset}
-                </div>
-              )}
-              <div className="progress">
-                <div
-                  className={barClass}
-                  style={
-                    progress?.phase === 'download' && progress.total > 0
-                      ? { width: `${percent}%` }
-                      : undefined
-                  }
-                />
-              </div>
-              <div className="source-busy">{t('source.busy')}</div>
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="source-link"
-            disabled={installing}
-            onClick={onPickExisting}
-          >
+          <button type="button" className="source-link" onClick={onPickExisting}>
             {t('source.alreadyHave')} {t('source.pickExisting')}
           </button>
         </div>
 
         <div className="modal-actions">
-          <Button
-            variant="secondary"
-            type="button"
-            disabled={cancelling}
-            onClick={() => (installing ? void cancelInstall() : close())}
-          >
-            {installing
-              ? cancelling
-                ? t('source.cancelling')
-                : t('source.cancelInstall')
-              : t('common.cancel')}
+          <Button variant="secondary" type="button" onClick={close}>
+            {t('common.cancel')}
           </Button>
-          <Button
-            type="button"
-            disabled={installing || !selectedAsset || !parentDir}
-            onClick={() => void install()}
-          >
-            {installing ? t('source.installing') : t('source.install')}
+          <Button type="button" disabled={!selectedAsset || !parentDir} onClick={enqueueInstall}>
+            {t('source.enqueue')}
           </Button>
         </div>
       </div>

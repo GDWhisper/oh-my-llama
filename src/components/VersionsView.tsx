@@ -3,12 +3,15 @@ import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n, type MessageKey } from '../i18n';
 import type { useRuntimes } from '../hooks/useRuntimes';
+import type { RuntimeTasksApi } from '../hooks/useRuntimeTasks';
 import { formatBytes, meaningfulFolderName, parentDirOf, pathKey } from '../lib/runtimeUtils';
+import { canOfferRuntimeUpdate } from '../lib/runtimeUpdate';
 import { serverStatusState } from '../lib/statusState';
 import { Button } from './Button';
 import { ConfirmDialog } from './ConfirmDialog';
 import { KindBadge } from './KindBadge';
 import { RuntimeDialog } from './RuntimeDialog';
+import { RuntimeUpdateDialog } from './RuntimeUpdateDialog';
 import { SourceDialog, type SourceDialogTarget } from './SourceDialog';
 import type { ToastTone } from './Toast';
 import type {
@@ -32,6 +35,9 @@ interface Props {
   unresponsive: boolean;
   saving: boolean;
   runtimesState: RuntimesHook;
+  runtimeTasks: RuntimeTasksApi;
+  exitPromptOpen: boolean;
+  closePromptOpen: boolean;
   onApply: (exePath: string) => Promise<void>;
   onConfigsMigrated: (updatedNames: string[], toExePath: string) => Promise<void>;
   onGoRun: () => void;
@@ -59,6 +65,9 @@ export function VersionsView({
   unresponsive,
   saving,
   runtimesState,
+  runtimeTasks,
+  exitPromptOpen,
+  closePromptOpen,
   onApply,
   onConfigsMigrated,
   onGoRun,
@@ -116,6 +125,34 @@ export function VersionsView({
   const runtimeRequestEpochRef = useRef<Record<string, number>>({});
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
+  const [updateTaskId, setUpdateTaskId] = useState<string | null>(null);
+  const updateTask = runtimeTasks.tasks.find((task) => task.id === updateTaskId) ?? null;
+
+  useEffect(() => {
+    if (updateTask?.status === 'succeeded') setUpdateTaskId(null);
+  }, [updateTask?.status]);
+
+  useEffect(() => {
+    if (exitPromptOpen || closePromptOpen) setUpdateTaskId(null);
+  }, [exitPromptOpen, closePromptOpen]);
+
+  useEffect(() => {
+    const succeeded = runtimeTasks.tasks.filter(
+      (task) => task.kind === 'update' && task.status === 'succeeded' && task.runtimeId,
+    );
+    if (succeeded.length === 0) return;
+    setUpdateChecks((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const task of succeeded) {
+        if (task.runtimeId && next[task.runtimeId]) {
+          delete next[task.runtimeId];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [runtimeTasks.tasks]);
 
   useEffect(() => {
     runtimeChannelsRef.current = Object.fromEntries(
@@ -600,17 +637,28 @@ export function VersionsView({
           const busyCheck = Boolean(checkingIds[runtime.id]);
           const updateInfo = updateChecks[runtime.id];
           const busyApply = applyingId === runtime.id;
+          const updateTask = runtimeTasks.tasks.find(
+            (task) =>
+              task.kind === 'update' &&
+              task.runtimeId === runtime.id &&
+              (task.status === 'queued' || task.status === 'running'),
+          );
+          const canUpdate = canOfferRuntimeUpdate(runtime, updateInfo);
+          const updateBusy = Boolean(updateTask);
           const applyDisabled =
             runtime.missing ||
             busyApply ||
             saving ||
+            updateBusy ||
             (active && (activeName === 'default' || !isDirty));
-          const removeDisabled = runtime.used_by.length > 0 || isRunningThis;
-          const removeDisabledTitle = isRunningThis
-            ? t('versions.removeRunning')
-            : runtime.used_by.length > 0
-              ? t('versions.removeUsed')
-              : undefined;
+          const removeDisabled = runtime.used_by.length > 0 || isRunningThis || updateBusy;
+          const removeDisabledTitle = updateBusy
+            ? t('versions.updating')
+            : isRunningThis
+              ? t('versions.removeRunning')
+              : runtime.used_by.length > 0
+                ? t('versions.removeUsed')
+                : undefined;
           const metaLine = [runtime.family, runtime.build, runtime.backend]
             .filter(Boolean)
             .join(' · ');
@@ -627,7 +675,7 @@ export function VersionsView({
                   <span className="runtime-name">{runtime.name}</span>
                   <KindBadge
                     kind={runtime.kind}
-                    onChange={(next) => void handleKind(runtime, next)}
+                    onChange={updateBusy ? undefined : (next) => void handleKind(runtime, next)}
                   />
                   {active && <span className="runtime-inuse">{t('versions.inUse')}</span>}
                   {runtime.managed && (
@@ -640,7 +688,7 @@ export function VersionsView({
                     <button
                       type="button"
                       className="source-link"
-                      disabled={busyProbe}
+                      disabled={busyProbe || updateBusy}
                       onClick={() => void handleProbe(runtime)}
                     >
                       {busyProbe ? t('versions.probing') : t('versions.probeInline')}
@@ -670,20 +718,7 @@ export function VersionsView({
                         <span className="runtime-update-new">
                           {t('versions.updateAvailable', { tag: updateInfo.latest_tag })}
                         </span>
-                        {updateInfo.has_compatible_assets ? (
-                          <button
-                            type="button"
-                            className="source-link"
-                            onClick={() =>
-                              openSourceDialog({
-                                repo: updateInfo.repo,
-                                tag: updateInfo.latest_tag,
-                              })
-                            }
-                          >
-                            {t('versions.downloadNew')}
-                          </button>
-                        ) : (
+                        {!canUpdate && (
                           <span className="runtime-update-old">
                             {t('versions.noCompatibleAssets')}
                           </span>
@@ -704,6 +739,11 @@ export function VersionsView({
                         <span className="runtime-update-old">
                           {t('versions.updateUnknownCurrent', { tag: updateInfo.latest_tag })}
                         </span>
+                        {!updateInfo.has_compatible_assets && (
+                          <span className="runtime-update-old">
+                            {t('versions.noCompatibleAssets')}
+                          </span>
+                        )}
                         {updateInfo.release_url && (
                           <button
                             type="button"
@@ -740,7 +780,7 @@ export function VersionsView({
                 {runtime.used_by.length > 0 && (
                   <div className="runtime-note runtime-used-row">
                     <span>{t('versions.usedBy', { names: runtime.used_by.join('、') })}</span>
-                    {hasOtherTargetFor(runtime) && (
+                    {!updateBusy && hasOtherTargetFor(runtime) && (
                       <button
                         type="button"
                         className="source-link"
@@ -764,7 +804,29 @@ export function VersionsView({
                       ? t('versions.apply')
                       : t('versions.applyAndSave')}
                 </Button>
-                <Button variant="secondary" type="button" onClick={() => openEditDialog(runtime)}>
+                {canUpdate && updateInfo && (
+                  <Button
+                    type="button"
+                    disabled={isRunningThis || runtime.missing}
+                    title={isRunningThis ? t('versions.removeRunning') : undefined}
+                    onClick={() =>
+                      setUpdateTaskId(runtimeTasks.enqueueUpdate(runtime, updateInfo.latest_tag))
+                    }
+                  >
+                    {updateTask?.status === 'queued'
+                      ? t('runtimeTasks.status.queued')
+                      : updateTask
+                        ? t('versions.updating')
+                        : t('versions.updateNow')}
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  type="button"
+                  disabled={updateBusy}
+                  title={updateBusy ? t('versions.updating') : undefined}
+                  onClick={() => openEditDialog(runtime)}
+                >
                   {t('versions.edit')}
                 </Button>
                 <Button
@@ -793,6 +855,18 @@ export function VersionsView({
         })}
       </div>
 
+      <RuntimeUpdateDialog
+        task={updateTask}
+        onBackground={() => setUpdateTaskId(null)}
+        onCancel={() => {
+          if (updateTask) void runtimeTasks.cancelTask(updateTask.id);
+        }}
+        onRetry={() => {
+          if (updateTask) runtimeTasks.retryTask(updateTask.id);
+        }}
+        onClose={() => setUpdateTaskId(null)}
+      />
+
       <SourceDialog
         open={sourceOpen}
         runtimes={runtimes}
@@ -801,10 +875,10 @@ export function VersionsView({
           setSourceOpen(false);
           setSourceTarget(null);
         }}
-        onInstalled={() => {
+        onEnqueue={(input) => {
           setFilter('all');
           setQuery('');
-          void refresh();
+          return runtimeTasks.enqueueDownload(input);
         }}
         onPickExisting={() => {
           setSourceOpen(false);

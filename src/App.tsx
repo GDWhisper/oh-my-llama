@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useServer } from './hooks/useServer';
 import { useRuntimes } from './hooks/useRuntimes';
+import { useRuntimeTasks } from './hooks/useRuntimeTasks';
 import { pathKey } from './lib/runtimeUtils';
 import { ControlPanel } from './components/ControlPanel';
 import { LogPanel } from './components/LogPanel';
@@ -22,6 +23,7 @@ import { UpdateToast } from './components/UpdateToast';
 import { Toast } from './components/Toast';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { CloseBehaviorDialog } from './components/CloseBehaviorDialog';
+import { RuntimeTaskBadge, RuntimeTaskBar } from './components/RuntimeTaskBar';
 import { KeepAwakeCustomDialog } from './components/KeepAwakeCustomDialog';
 import { MetricsPanel } from './components/MetricsPanel';
 import { TitleBar } from './components/TitleBar';
@@ -298,6 +300,31 @@ export default function App() {
     invoke('resolve_close_choice', { minimize, remember }).catch(() => {});
   };
 
+  const [runtimeExitPromptOpen, setRuntimeExitPromptOpen] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listenGuarded(
+      'runtime-task-exit-prompt',
+      () => setRuntimeExitPromptOpen(true),
+      () => disposed,
+    ).then((stop) => {
+      if (stop) unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const resolveRuntimeExitPrompt = () => {
+    setRuntimeExitPromptOpen(false);
+    runtimeTasks.shutdown();
+    invoke('resolve_close_choice', { minimize: false, remember: false, force: true }).catch(
+      () => {},
+    );
+  };
+
   // 托盘「自定义…」：原生菜单没有输入框，后端点该项时唤起主窗并 emit，这里弹输入弹窗。
   const [keepAwakeCustomOpen, setKeepAwakeCustomOpen] = useState(false);
   useEffect(() => {
@@ -360,6 +387,38 @@ export default function App() {
       showToast(String(err), 'error');
     }
   };
+
+  const runtimeTasks = useRuntimeTasks({
+    updateVersion: runtimesState.updateVersion,
+    onUpdateSucceeded: (result) => {
+      // 原地更新：版本目录与启动程序路径不变，配置无需重新加载或改写。
+      const tag = result.runtime.source?.tag ?? '';
+      showToast(
+        result.warning
+          ? t('versions.updatedWithWarning', { tag, warning: result.warning })
+          : t('versions.updatedTo', { tag }),
+        result.warning ? 'info' : 'success',
+      );
+    },
+    onDownloadSucceeded: async (result) => {
+      await runtimesState.refresh();
+      showToast(
+        result.warning
+          ? t('versions.downloadedWithWarning', {
+              name: result.runtime.name,
+              warning: result.warning,
+            })
+          : t('versions.downloaded', { name: result.runtime.name }),
+        result.warning ? 'info' : 'success',
+      );
+    },
+  });
+
+  useEffect(() => {
+    invoke('set_runtime_queue_active', { active: runtimeTasks.hasActiveTasks }).catch(() => {});
+  }, [runtimeTasks.hasActiveTasks]);
+
+  const [runTaskDismissed, setRunTaskDismissed] = useState(false);
 
   const openVersionsView = () => {
     setView('versions');
@@ -474,6 +533,14 @@ export default function App() {
   const statusState = serverStatusState(status, unresponsive);
   const statusText = t(`status.${statusState}`);
   const statusClass = statusState;
+  const runTerminalTaskCount = runtimeTasks.tasks.filter(
+    (task) => task.status === 'failed' || task.status === 'cancelled',
+  ).length;
+  const showRunTaskBadge =
+    view === 'run' && (runtimeTasks.hasActiveTasks ? runTaskDismissed : runTerminalTaskCount > 0);
+  const runTaskBadgeCount = runtimeTasks.hasActiveTasks
+    ? runtimeTasks.activeCount
+    : runTerminalTaskCount;
 
   return (
     <main className="app">
@@ -536,14 +603,25 @@ export default function App() {
                 <h1>Oh My Llama</h1>
                 <div className={`status ${statusClass}`}>{statusText}</div>
               </div>
-              <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
-                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="currentColor"
-                    d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
+              <div className="header-actions">
+                {showRunTaskBadge && (
+                  <RuntimeTaskBadge
+                    count={runTaskBadgeCount}
+                    onClick={() => {
+                      if (runtimeTasks.hasActiveTasks) setRunTaskDismissed(false);
+                      else openVersionsView();
+                    }}
                   />
-                </svg>
-              </IconButton>
+                )}
+                <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="currentColor"
+                      d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
+                    />
+                  </svg>
+                </IconButton>
+              </div>
             </div>
             <ControlPanel
               status={status}
@@ -651,6 +729,9 @@ export default function App() {
               unresponsive={unresponsive}
               saving={saving}
               runtimesState={runtimesState}
+              runtimeTasks={runtimeTasks}
+              exitPromptOpen={runtimeExitPromptOpen}
+              closePromptOpen={closePromptOpen}
               onApply={applyRuntime}
               onConfigsMigrated={reloadConfigsAfterMigrate}
               onGoRun={() => setView('run')}
@@ -661,6 +742,20 @@ export default function App() {
           {error && <div className="error-banner">{error}</div>}
         </div>
       </div>
+      <RuntimeTaskBar
+        view={view}
+        tasks={runtimeTasks.tasks}
+        activeTask={runtimeTasks.activeTask}
+        queuedCount={runtimeTasks.queuedCount}
+        hasActiveTasks={runtimeTasks.hasActiveTasks}
+        runDismissed={runTaskDismissed}
+        onDismissRun={() => setRunTaskDismissed(true)}
+        onOpenVersions={openVersionsView}
+        onCancelTask={(id) => void runtimeTasks.cancelTask(id)}
+        onRetryTask={runtimeTasks.retryTask}
+        onRemoveTask={runtimeTasks.removeTask}
+        onClearFailed={runtimeTasks.clearFailed}
+      />
       {toast && (
         <Toast key={toast.id} message={toast.message} tone={toast.tone} onDismiss={dismissToast} />
       )}
@@ -719,6 +814,16 @@ export default function App() {
         open={closePromptOpen}
         onDecide={resolveClosePrompt}
         onCancel={() => setClosePromptOpen(false)}
+      />
+      <ConfirmDialog
+        open={runtimeExitPromptOpen}
+        title={t('runtimeTasks.exitTitle')}
+        message={t('runtimeTasks.exitBody')}
+        confirmText={t('runtimeTasks.exitConfirm')}
+        cancelText={t('runtimeTasks.exitCancel')}
+        danger
+        onConfirm={resolveRuntimeExitPrompt}
+        onCancel={() => setRuntimeExitPromptOpen(false)}
       />
       <KeepAwakeCustomDialog
         open={keepAwakeCustomOpen}

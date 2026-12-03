@@ -8,18 +8,19 @@
 //! - 解压失败 / 中断时清理临时目录，不留半成品。
 
 use crate::runtimes::{
-    display_path, install_root, load_store_checked, probe_version, relative_to_root, save_store,
-    scan_candidates, store_path, unique_id, RuntimeEntry, RuntimeSource, RuntimeView,
+    display_path, install_root, load_store_checked, probe_version,
+    refresh_runtime_after_inplace_update, relative_to_root, save_store, scan_candidates,
+    store_path, unique_id, InPlaceVersionInfo, RuntimeEntry, RuntimeSource, RuntimeView,
     RUNTIME_STORE_LOCK,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as VersionOrdering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
@@ -62,8 +63,93 @@ static GH_AUTO_AUTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static UPDATE_CHECK_IN_FLIGHT: LazyLock<Mutex<HashMap<String, ()>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// 当前安装的取消旗标。同一时间只允许一个安装，并发请求会被明确拒绝。
-static INSTALL_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+#[derive(Clone)]
+pub(crate) struct InstallSlot {
+    pub(crate) task_id: String,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) committing: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) struct InstallState {
+    slot: Option<InstallSlot>,
+    cancelled_tasks: HashSet<String>,
+    exiting: bool,
+}
+
+impl InstallState {
+    pub(crate) fn begin(&mut self, task_id: &str) -> Result<InstallSlot, String> {
+        if self.exiting {
+            return Err("应用正在退出，已停止启动新的运行时任务。".to_string());
+        }
+        if self.cancelled_tasks.remove(task_id) {
+            return Err("已取消安装。".to_string());
+        }
+        if self.slot.is_some() {
+            return Err("已有版本正在下载安装中，请等待当前任务完成或取消后再试。".to_string());
+        }
+        let slot = InstallSlot {
+            task_id: task_id.to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            committing: Arc::new(AtomicBool::new(false)),
+        };
+        self.slot = Some(slot.clone());
+        Ok(slot)
+    }
+
+    pub(crate) fn cancel(&mut self, task_id: Option<&str>) -> Result<(), String> {
+        if let Some(task_id) = task_id {
+            if let Some(slot) = self.slot.as_ref() {
+                if slot.task_id == task_id {
+                    if slot.committing.load(Ordering::Relaxed) {
+                        return Err("安装正在完成，无法取消。".to_string());
+                    }
+                    slot.cancel.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+            self.cancelled_tasks.insert(task_id.to_string());
+            return Ok(());
+        }
+        if let Some(slot) = self.slot.as_ref() {
+            if slot.committing.load(Ordering::Relaxed) {
+                return Err("安装正在完成，无法取消。".to_string());
+            }
+            slot.cancel.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, task_id: &str) {
+        if self
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.task_id == task_id)
+        {
+            self.slot = None;
+        }
+        self.cancelled_tasks.remove(task_id);
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        self.slot.is_some()
+    }
+
+    pub(crate) fn begin_exit(&mut self) {
+        self.exiting = true;
+        if let Some(slot) = self.slot.as_ref() {
+            if !slot.committing.load(Ordering::Relaxed) {
+                slot.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// 当前安装的取消旗标与提交边界。同一时间只允许一个安装，并发请求会被明确拒绝。
+/// 取消请求按任务 ID 预登记，关闭「前端已 running、后端尚未建槽」的丢失窗口。
+static INSTALL_STATE: LazyLock<Mutex<InstallState>> =
+    LazyLock::new(|| Mutex::new(InstallState::default()));
+static INSTALL_STATE_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 
 /// 本机 GPU 推荐后端与摘要（进程期内硬件不变，探测一次即可）。
 static HARDWARE_INFO: LazyLock<(Vec<String>, String)> = LazyLock::new(detect_gpu_hardware);
@@ -90,14 +176,50 @@ pub(crate) fn acquire_update_check(repo: &str) -> Result<UpdateCheckGuard, Strin
     Ok(UpdateCheckGuard(key))
 }
 
-struct InstallSlotGuard;
+struct InstallSlotGuard {
+    task_id: String,
+}
 
 impl Drop for InstallSlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = INSTALL_CANCEL.lock() {
-            *guard = None;
-        }
+        let mut state = INSTALL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.finish(&self.task_id);
+        drop(state);
+        INSTALL_STATE_CHANGED.notify_all();
     }
+}
+
+fn begin_runtime_install(task_id: &str) -> Result<(InstallSlot, InstallSlotGuard), String> {
+    let mut state = INSTALL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let slot = state.begin(task_id)?;
+    Ok((
+        slot,
+        InstallSlotGuard {
+            task_id: task_id.to_string(),
+        },
+    ))
+}
+
+fn begin_runtime_install_commit(task_id: &str) -> Result<(), String> {
+    let state = INSTALL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let active = state
+        .slot
+        .as_ref()
+        .ok_or_else(|| "安装状态已失效，无法提交更新。".to_string())?;
+    if active.task_id != task_id {
+        return Err("安装任务已失效，无法提交更新。".to_string());
+    }
+    if active.cancel.load(Ordering::Relaxed) {
+        return Err("已取消安装。".to_string());
+    }
+    active.committing.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -275,7 +397,7 @@ pub struct ReleaseView {
 pub struct InstallProgress {
     pub source_id: String,
     pub asset: String,
-    /// download | extract | done
+    /// download | extract | done | commit
     pub phase: String,
     pub received: u64,
     pub total: u64,
@@ -285,6 +407,15 @@ pub struct InstallProgress {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallRuntimeResult {
+    pub runtime: RuntimeView,
+    pub warning: String,
+    pub self_check_passed: bool,
+    #[serde(skip)]
+    pub temp_dir: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateRuntimeResult {
     pub runtime: RuntimeView,
     pub warning: String,
 }
@@ -894,41 +1025,564 @@ pub async fn check_runtime_update(id: String) -> Result<RuntimeUpdateCheck, Stri
     .map_err(|err| format!("检查更新失败：{err}"))?
 }
 
-#[tauri::command]
-pub fn cancel_runtime_install() {
-    if let Ok(guard) = INSTALL_CANCEL.lock() {
-        if let Some(flag) = guard.as_ref() {
-            flag.store(true, Ordering::Relaxed);
-        }
+static RUNTIME_QUEUE_ACTIVE: AtomicBool = AtomicBool::new(false);
+const SERVER_LIFECYCLE_IDLE: u8 = 0;
+const SERVER_LIFECYCLE_STARTING: u8 = 1;
+const SERVER_LIFECYCLE_COMMITTING: u8 = 2;
+static SERVER_LIFECYCLE: AtomicU8 = AtomicU8::new(SERVER_LIFECYCLE_IDLE);
+
+pub(crate) struct ServerStartGuard;
+
+impl Drop for ServerStartGuard {
+    fn drop(&mut self) {
+        let _ = SERVER_LIFECYCLE.compare_exchange(
+            SERVER_LIFECYCLE_STARTING,
+            SERVER_LIFECYCLE_IDLE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
+}
+
+pub(crate) fn try_begin_server_start() -> Result<ServerStartGuard, String> {
+    SERVER_LIFECYCLE
+        .compare_exchange(
+            SERVER_LIFECYCLE_IDLE,
+            SERVER_LIFECYCLE_STARTING,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .map_err(|current| {
+            if current == SERVER_LIFECYCLE_COMMITTING {
+                "运行时正在完成更新，请稍后启动服务。".to_string()
+            } else {
+                "服务正在启动中。".to_string()
+            }
+        })?;
+    Ok(ServerStartGuard)
+}
+
+pub(crate) struct RuntimeCommitGuard;
+
+impl Drop for RuntimeCommitGuard {
+    fn drop(&mut self) {
+        let _ = SERVER_LIFECYCLE.compare_exchange(
+            SERVER_LIFECYCLE_COMMITTING,
+            SERVER_LIFECYCLE_IDLE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+pub(crate) fn try_begin_runtime_commit() -> Result<RuntimeCommitGuard, String> {
+    SERVER_LIFECYCLE
+        .compare_exchange(
+            SERVER_LIFECYCLE_IDLE,
+            SERVER_LIFECYCLE_COMMITTING,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .map_err(|current| {
+            if current == SERVER_LIFECYCLE_STARTING {
+                "服务正在启动，已取消本次更新提交。".to_string()
+            } else {
+                "另有运行时任务正在提交。".to_string()
+            }
+        })?;
+    Ok(RuntimeCommitGuard)
+}
+
+#[tauri::command]
+pub fn set_runtime_queue_active(active: bool) {
+    RUNTIME_QUEUE_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub(crate) fn runtime_task_active() -> bool {
+    RUNTIME_QUEUE_ACTIVE.load(Ordering::Relaxed) || runtime_install_active()
+}
+
+pub(crate) fn runtime_install_active() -> bool {
+    INSTALL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .has_active()
+}
+
+#[tauri::command]
+pub fn cancel_runtime_install(task_id: Option<String>) -> Result<(), String> {
+    INSTALL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cancel(task_id.as_deref())
+}
+
+/// 确认退出后先封住新任务入口，再取消当前任务并等待其提交阶段和目录清理完成。
+pub(crate) async fn stop_runtime_install_for_exit() {
+    INSTALL_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .begin_exit();
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        let mut state = INSTALL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.has_active() {
+            state = INSTALL_STATE_CHANGED
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    })
+    .await;
 }
 
 #[tauri::command]
 pub async fn install_runtime(
     app: tauri::AppHandle,
+    task_id: String,
     source_id: Option<String>,
     repo: Option<String>,
     tag: String,
     asset_name: String,
     parent_dir: String,
 ) -> Result<InstallRuntimeResult, String> {
-    let resolved = resolve_source(source_id.as_deref(), repo.as_deref())?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut guard = INSTALL_CANCEL
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_some() {
-            return Err("已有版本正在下载安装中，请等待当前任务完成或取消后再试。".to_string());
-        }
-        *guard = Some(cancel.clone());
-    }
-    let _slot_guard = InstallSlotGuard;
+    let (slot, _slot_guard) = begin_runtime_install(&task_id)?;
     let joined = tauri::async_runtime::spawn_blocking(move || {
-        install_blocking(app, &resolved, &tag, &asset_name, &parent_dir, &cancel)
+        let resolved = resolve_source(source_id.as_deref(), repo.as_deref())?;
+        let control = InstallControl {
+            task_id: &task_id,
+            cancel: &slot.cancel,
+        };
+        install_blocking(app, &resolved, &tag, &asset_name, &parent_dir, &control)
     })
     .await;
     joined.map_err(|err| format!("安装失败：{err}"))?
+}
+
+pub(crate) fn select_update_asset<'a>(
+    current: &RuntimeEntry,
+    resolved: &ResolvedSource,
+    release: &'a GhRelease,
+) -> Result<&'a GhAsset, String> {
+    let assets = filtered_release_assets(resolved, release);
+    let current_name = current
+        .source
+        .as_ref()
+        .map(|source| {
+            source
+                .url
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .split('?')
+                .next()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let current_label = asset_label(current_name);
+    let parsed_backend = asset_backend(current_name);
+    let current_backend = if parsed_backend.is_empty() {
+        current.backend.trim().to_string()
+    } else {
+        parsed_backend
+    };
+    let has_identity =
+        !current_name.is_empty() || !current_label.is_empty() || !current_backend.is_empty();
+    if has_identity {
+        if let Some(exact) = assets
+            .iter()
+            .find(|asset| !current_name.is_empty() && asset.name == current_name)
+        {
+            return Ok(exact);
+        }
+        if !current_label.is_empty() {
+            return assets
+                .iter()
+                .find(|asset| asset_label(&asset.name) == current_label)
+                .copied()
+                .ok_or_else(|| {
+                    format!("未找到与当前版本标签匹配的安装包（label: {current_label}）。")
+                });
+        }
+        if !current_backend.is_empty() {
+            let matches: Vec<&GhAsset> = assets
+                .into_iter()
+                .filter(|asset| asset_backend(&asset.name) == current_backend)
+                .collect();
+            if matches.is_empty() {
+                return Err(format!(
+                    "未找到与当前版本匹配的安装包（backend: {current_backend}）。"
+                ));
+            }
+            let labels: HashSet<String> = matches
+                .iter()
+                .map(|asset| asset_label(&asset.name))
+                .collect();
+            if labels.len() > 1 {
+                return Err(format!(
+                    "当前版本缺少指令集标签，无法在多个安装包中安全选择（backend: {current_backend}）。"
+                ));
+            }
+            return Ok(matches[0]);
+        }
+        return Err("未找到与当前版本匹配的安装包。".to_string());
+    }
+
+    assets
+        .iter()
+        .find(|asset| is_recommended_asset(&asset.name, &HARDWARE_INFO.0))
+        .copied()
+        .ok_or_else(|| "该版本没有匹配的推荐安装包。".to_string())
+}
+
+fn runtime_update_error(code: &str, detail: &str) -> String {
+    if detail.trim().is_empty() {
+        format!("runtime_update:{code}")
+    } else {
+        format!("runtime_update:{code}:{detail}")
+    }
+}
+
+pub(crate) fn runtime_update_target_matches(
+    current: &RuntimeEntry,
+    expected: &RuntimeEntry,
+) -> bool {
+    current == expected
+}
+
+#[tauri::command]
+pub async fn update_runtime_version(
+    app: tauri::AppHandle,
+    task_id: String,
+    id: String,
+    tag: String,
+) -> Result<UpdateRuntimeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (slot, _slot_guard) = begin_runtime_install(&task_id).map_err(|err| {
+            let code = if err.contains("已取消") {
+                "cancelled"
+            } else {
+                "busy"
+            };
+            runtime_update_error(code, &err)
+        })?;
+        let running_exe = crate::running_managed_server_exe_blocking(&app);
+        let tag = tag.trim().to_string();
+        if tag.is_empty() {
+            return Err(runtime_update_error("invalid_target", "目标版本标签为空。"));
+        }
+        let app_data =
+            crate::resolve_app_data().map_err(|err| runtime_update_error("failed", &err))?;
+        let path = store_path(&app_data);
+        let (
+            resolved,
+            parent_dir,
+            target_root,
+            current_exe,
+            current_relative_exe,
+            update_channel,
+            current_entry,
+        ) = {
+            let _guard = RUNTIME_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let store =
+                load_store_checked(&path).map_err(|err| runtime_update_error("failed", &err))?;
+            let entry = store
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.id == id)
+                .ok_or_else(|| runtime_update_error("not_found", "未找到该版本。"))?;
+            let source = entry
+                .source
+                .as_ref()
+                .filter(|source| source.kind == "github" && !source.repo.trim().is_empty())
+                .ok_or_else(|| runtime_update_error("no_source", "尚未配置 GitHub 更新源。"))?;
+            if source.tag.trim().eq_ignore_ascii_case(&tag) {
+                return Err(runtime_update_error("already_latest", "该版本已经是最新。"));
+            }
+            let resolved = resolve_source(None, Some(&source.repo))
+                .map_err(|err| runtime_update_error("no_source", &err))?;
+            let root = Path::new(entry.root.trim());
+            if !root.is_absolute() || !root.is_dir() {
+                return Err(runtime_update_error("invalid_target", "版本目录无效。"));
+            }
+            let root_canonical = fs::canonicalize(root).map_err(|err| {
+                runtime_update_error("invalid_target", &format!("版本目录无效：{err}"))
+            })?;
+            let current_exe = crate::runtimes::resolve_exe(entry);
+            let exe_canonical = fs::canonicalize(&current_exe).map_err(|err| {
+                runtime_update_error("invalid_target", &format!("启动程序无效：{err}"))
+            })?;
+            if !exe_canonical.is_file() {
+                return Err(runtime_update_error("invalid_target", "启动程序无效。"));
+            }
+            // 登记的启动程序必须真的位于版本目录内：指向目录外的绝对路径时，
+            // 覆盖只会写进目录、真正的启动程序不会被更新，属于必须拦下的假成功。
+            let current_relative_exe = exe_canonical
+                .strip_prefix(&root_canonical)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    runtime_update_error("invalid_target", "启动程序不在版本目录内，无法原地更新。")
+                })?;
+            if current_relative_exe.as_os_str().is_empty() {
+                return Err(runtime_update_error("invalid_target", "启动程序路径无效。"));
+            }
+            let target_root = root_canonical.clone();
+            let parent_dir = root_canonical
+                .parent()
+                .map(Path::to_path_buf)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .ok_or_else(|| runtime_update_error("invalid_target", "版本目录无效。"))?;
+            (
+                resolved,
+                parent_dir,
+                target_root,
+                current_exe,
+                current_relative_exe,
+                entry.update_channel.clone(),
+                entry.clone(),
+            )
+        };
+        if let Some(running_exe) = running_exe.as_deref() {
+            if crate::path_key(running_exe) == crate::path_key(&current_exe) {
+                return Err(runtime_update_error("running", "该版本正在运行中。"));
+            }
+        }
+        let channel = normalize_update_channel(&update_channel)
+            .map_err(|err| runtime_update_error("invalid_target", &err))?;
+        let release = fetch_release(&resolved.repo, &tag).map_err(|err| {
+            let code = if err.contains("非法字符") || err.contains("404") {
+                "invalid_target"
+            } else {
+                "failed"
+            };
+            runtime_update_error(code, &err)
+        })?;
+        if slot.cancel.load(Ordering::Relaxed) {
+            return Err(runtime_update_error("cancelled", "已取消更新。"));
+        }
+        if release.draft || !release_matches_channel(&release, channel) {
+            return Err(runtime_update_error(
+                "invalid_target",
+                "目标版本不属于当前更新通道。",
+            ));
+        }
+        let main = select_update_asset(&current_entry, &resolved, &release)
+            .map_err(|err| runtime_update_error("no_asset", &err))?
+            .clone();
+        let mut staged_temp = None;
+        // 覆盖已开始且未能自动还原：备份还在临时目录里，必须保留现场供启动恢复。
+        let mut preserve_scene = false;
+        let control = InstallControl {
+            task_id: &task_id,
+            cancel: &slot.cancel,
+        };
+        let outcome = (|| -> Result<UpdateRuntimeResult, String> {
+            let installed = install_release_with_cancel(
+                &app,
+                &resolved,
+                &release,
+                &main.name,
+                &parent_dir,
+                &control,
+                InstallMode::StageOnly,
+            )
+            .map_err(|err| {
+                let code = if slot.cancel.load(Ordering::Relaxed) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                runtime_update_error(code, &err)
+            })?;
+            staged_temp = Some(installed.temp_dir.clone());
+            if slot.cancel.load(Ordering::Relaxed) {
+                return Err(runtime_update_error("cancelled", "已取消更新。"));
+            }
+            if !installed.self_check_passed {
+                return Err(runtime_update_error(
+                    "self_check_failed",
+                    &installed.warning,
+                ));
+            }
+
+            let _commit_guard =
+                try_begin_runtime_commit().map_err(|err| runtime_update_error("busy", &err))?;
+            let running_exe = crate::running_managed_server_exe_blocking(&app);
+            if let Some(running_exe) = running_exe.as_deref() {
+                if crate::path_key(running_exe) == crate::path_key(&current_exe) {
+                    return Err(runtime_update_error("running", "该版本正在运行中。"));
+                }
+            }
+
+            let runtime_path = store_path(&app_data);
+            let _runtime_guard = RUNTIME_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut store = load_store_checked(&runtime_path)
+                .map_err(|err| runtime_update_error("failed", &err))?;
+            let current = store
+                .runtimes
+                .iter()
+                .find(|runtime| runtime.id == id)
+                .ok_or_else(|| runtime_update_error("target_changed", "要更新的版本已被移除。"))?;
+            if !runtime_update_target_matches(current, &current_entry) {
+                return Err(runtime_update_error(
+                    "target_changed",
+                    "更新期间版本登记信息已改变，已取消更新。",
+                ));
+            }
+            let staged_root = PathBuf::from(&installed.runtime.entry.root);
+            let package_files = collect_package_files(&staged_root)
+                .map_err(|err| runtime_update_error("failed", &err))?;
+            // 登记的启动程序必须真的会被新包替换：入口名不同（如 llama-serve 与
+            // llama-server）时覆盖不会碰旧启动程序，登记却会指向新版，属于假成功。
+            if !package_files.iter().any(|relative| {
+                crate::path_key(&display_path(relative))
+                    == crate::path_key(&display_path(&current_relative_exe))
+            }) {
+                return Err(runtime_update_error(
+                    "no_asset",
+                    "新版安装包不含当前登记的启动程序，无法原地更新。",
+                ));
+            }
+            let backup = installed.temp_dir.join("overlay-backup");
+            begin_runtime_install_commit(&task_id).map_err(|err| {
+                let code = if err.contains("已取消") {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                runtime_update_error(code, &err)
+            })?;
+            ProgressSink::new(app.clone(), &resolved.id, &main.name, 1, 1).phase("commit");
+            write_in_place_update_journal(
+                &app_data,
+                &installed.temp_dir,
+                &target_root,
+                &backup,
+                &id,
+                &release.tag_name,
+            )
+            .map_err(|err| runtime_update_error("failed", &err))?;
+            if let Err(failure) = overlay_files(&staged_root, &target_root, &backup) {
+                preserve_scene = !failure.restored;
+                let code = if failure.restored {
+                    "failed"
+                } else {
+                    "rollback_failed"
+                };
+                return Err(runtime_update_error(code, &failure.error));
+            }
+            let source = installed
+                .runtime
+                .entry
+                .source
+                .clone()
+                .ok_or_else(|| runtime_update_error("failed", "新版运行时缺少更新源。"))?;
+            let commit_result = (|| -> Result<RuntimeEntry, String> {
+                let updated = refresh_runtime_after_inplace_update(
+                    &mut store,
+                    &id,
+                    &InPlaceVersionInfo {
+                        build: installed.runtime.entry.build,
+                        commit: installed.runtime.entry.commit,
+                        version_line: installed.runtime.entry.version_line,
+                        backend: installed.runtime.entry.backend,
+                        update_channel: installed.runtime.entry.update_channel,
+                        source,
+                        name: installed.runtime.entry.name,
+                    },
+                )
+                .map_err(|err| runtime_update_error("failed", &err))?;
+                save_store(&runtime_path, &store)
+                    .map_err(|err| runtime_update_error("failed", &err))?;
+                Ok(updated)
+            })();
+            let updated = match commit_result {
+                Ok(updated) => updated,
+                Err(err) => {
+                    // 登记未保存：按备份还原。还原失败必须保留日志与备份供启动恢复重试。
+                    if let Err(rollback_err) = undo_overlay(&target_root, &backup) {
+                        preserve_scene = true;
+                        return Err(runtime_update_error(
+                            "rollback_failed",
+                            &format!("{err}；回滚失败：{rollback_err}"),
+                        ));
+                    }
+                    return Err(err);
+                }
+            };
+            // 登记已保存：先落 registered 标记再清理，两步之间崩溃也不会把新版文件回退。
+            // 标记失败不回滚也不报失败：文件与清单都已提交，恢复侧还能按清单 tag 兜底判定。
+            let mut warning = installed.warning;
+            if let Err(err) = mark_in_place_registered(&app_data) {
+                let note = format!("更新完成，但收尾标记写入失败：{err}");
+                if warning.is_empty() {
+                    warning = note;
+                } else {
+                    warning.push('\n');
+                    warning.push_str(&note);
+                }
+            }
+            let used_by = crate::named_config_server_paths()
+                .into_iter()
+                .filter(|(_, path)| crate::path_key(path) == crate::path_key(&current_exe))
+                .map(|(name, _)| name)
+                .collect();
+            ProgressSink::new(app.clone(), &resolved.id, &main.name, 1, 1).phase("done");
+            // 覆盖已成功，备份删除失败只影响磁盘占用，不回退更新，但必须告知用户。
+            if let Err(err) = remove_dir_all_if_exists(&backup) {
+                let note = format!("更新完成，但旧文件备份清理失败，可稍后手动删除：{err}");
+                if warning.is_empty() {
+                    warning = note;
+                } else {
+                    warning.push('\n');
+                    warning.push_str(&note);
+                }
+            }
+            Ok(UpdateRuntimeResult {
+                runtime: RuntimeView {
+                    entry: updated,
+                    exe_path: current_exe,
+                    missing: false,
+                    used_by,
+                },
+                warning,
+            })
+        })();
+        match outcome {
+            Ok(result) => {
+                if let Some(temp) = staged_temp {
+                    if let Err(err) = remove_dir_all_if_exists(&temp) {
+                        // 更新已成功，临时目录清理失败只影响磁盘占用；保留日志让启动恢复重试删除。
+                        eprintln!("更新后清理临时目录失败，保留日志供下次重试：{err}");
+                        return Ok(result);
+                    }
+                }
+                clear_install_journal(&app_data);
+                Ok(result)
+            }
+            Err(err) => {
+                if !preserve_scene {
+                    // 临时目录清理失败时保留日志，交给启动恢复重试删除，与安装侧语义一致。
+                    // staged_temp 为 None 说明失败发生在安装侧、本次没产生暂存目录，
+                    // 安装侧可能已特意保留日志，这里不能替它清掉。
+                    let cleaned = match staged_temp {
+                        Some(temp) => remove_dir_all_if_exists(&temp).is_ok(),
+                        None => false,
+                    };
+                    if cleaned {
+                        clear_install_journal(&app_data);
+                    }
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|err| runtime_update_error("failed", &err.to_string()))?
 }
 
 /// reqwest 的 rustls-no-provider 要求进程级 CryptoProvider；updater 只在检查更新时
@@ -1936,6 +2590,7 @@ pub(crate) fn asset_backend(name: &str) -> String {
             .chars()
             .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
             .collect();
+        let version = version.trim_end_matches('.');
         if !version.is_empty() {
             return format!("CUDA {version}");
         }
@@ -2213,6 +2868,141 @@ fn copy_files_flat(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn safe_package_relative(path: &Path) -> bool {
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn collect_package_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    fn visit(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+        let entries = fs::read_dir(dir).map_err(|err| format!("读取安装包目录失败：{err}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("读取安装包目录失败：{err}"))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|err| format!("读取安装包文件类型失败：{err}"))?;
+            if file_type.is_dir() {
+                visit(root, &path, files)?;
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .map_err(|err| format!("计算安装包文件路径失败：{err}"))?
+                    .to_path_buf();
+                if !safe_package_relative(&relative) {
+                    return Err("安装包包含不安全的文件路径。".to_string());
+                }
+                files.push(relative);
+            } else {
+                return Err("安装包包含不支持的文件类型。".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    visit(root, root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+/// 覆盖失败的结果：restored 表示目录是否已完整还原到覆盖前。
+/// false 时旧文件备份仍在，现场必须保留（日志与临时目录都不能清），供启动恢复重试。
+#[derive(Debug)]
+pub(crate) struct OverlayFailure {
+    pub error: String,
+    pub restored: bool,
+}
+
+/// 将暂存包覆盖到现有运行时目录；被覆盖的旧文件按相对路径备份，其它用户文件不动。
+/// 中途失败时立即按备份还原；无论还原成败都返回 OverlayFailure，不吞还原错误。
+pub(crate) fn overlay_files(
+    staging: &Path,
+    root: &Path,
+    backup: &Path,
+) -> Result<Vec<PathBuf>, OverlayFailure> {
+    let files = match collect_package_files(staging) {
+        Ok(files) => files,
+        Err(error) => {
+            return Err(OverlayFailure {
+                error,
+                restored: true,
+            })
+        }
+    };
+    let result = (|| -> Result<(), String> {
+        for relative in &files {
+            let source = staging.join(relative);
+            let target = root.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|err| format!("创建运行时目录失败：{err}"))?;
+            }
+            if target.exists() {
+                if !target.is_file() {
+                    return Err(format!("覆盖目标不是文件：{}", target.display()));
+                }
+                let saved = backup.join(relative);
+                if let Some(parent) = saved.parent() {
+                    fs::create_dir_all(parent).map_err(|err| format!("创建备份目录失败：{err}"))?;
+                }
+                let saved_tmp = saved.with_extension(format!(
+                    "{}.tmp",
+                    saved
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .unwrap_or("")
+                ));
+                fs::copy(&target, &saved_tmp)
+                    .map_err(|err| format!("备份旧运行时文件失败：{err}"))?;
+                fs::rename(&saved_tmp, &saved)
+                    .map_err(|err| format!("提交旧运行时文件备份失败：{err}"))?;
+            }
+            fs::copy(&source, &target).map_err(|err| format!("覆盖运行时文件失败：{err}"))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        return Err(match undo_overlay(root, backup) {
+            Ok(()) => OverlayFailure {
+                error,
+                restored: true,
+            },
+            Err(rollback_err) => OverlayFailure {
+                error: format!("{error}；回滚失败：{rollback_err}"),
+                restored: false,
+            },
+        });
+    }
+    Ok(files)
+}
+
+/// 撤销一次覆盖：只依据备份目录里实际存在的文件还原，可重复执行——
+/// 崩溃恢复不依赖阶段标记或提交时的文件清单，避免把未备份的旧文件误当新增文件移走。
+/// 包里新增的文件（旧版没有、无备份）留在目录里，与旧版共存不影响运行。
+pub(crate) fn undo_overlay(root: &Path, backup: &Path) -> Result<(), String> {
+    if !backup.exists() {
+        return Ok(());
+    }
+    let files = collect_package_files(backup)?;
+    for relative in files {
+        let saved = backup.join(&relative);
+        let target = root.join(&relative);
+        if target.exists() {
+            if !target.is_file() {
+                return Err(format!("还原目标不是文件：{}", target.display()));
+            }
+            fs::remove_file(&target).map_err(|err| format!("移除新版运行时文件失败：{err}"))?;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("恢复运行时目录失败：{err}"))?;
+        }
+        fs::rename(&saved, &target).map_err(|err| format!("恢复旧运行时文件失败：{err}"))?;
+    }
+    Ok(())
+}
+
 fn subdirs(root: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
@@ -2293,24 +3083,317 @@ impl ProgressSink {
     }
 }
 
+/// 原地更新的提交现场。backup_dir 必须位于 temp_dir 内（恢复时校验）；
+/// registered 标记「文件已覆盖且登记已保存」，此后恢复只清理、绝不回退文件。
+/// runtime_id / target_tag 用于兜底：save_store 成功后、registered 标记落盘前崩溃时，
+/// 恢复靠「清单里该条目的 source.tag 已是目标 tag」识别登记已保存，避免把新版文件回退。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct InPlaceUpdateJournal {
+    pub(crate) target_root: String,
+    pub(crate) backup_dir: String,
+    #[serde(default)]
+    pub(crate) registered: bool,
+    #[serde(default)]
+    pub(crate) runtime_id: String,
+    #[serde(default)]
+    pub(crate) target_tag: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallJournal {
+    #[serde(default)]
+    pid: u32,
+    temp_dir: String,
+    final_dir: Option<String>,
+    #[serde(default)]
+    in_place: Option<InPlaceUpdateJournal>,
+}
+
+fn install_journal_path(app_data: &Path) -> PathBuf {
+    app_data.join("OhMyLlama").join("runtime-install.journal")
+}
+
+fn append_install_journal(app_data: &Path, journal: &InstallJournal) -> Result<(), String> {
+    let path = install_journal_path(app_data);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "安装日志目录无效。".to_string())?;
+    fs::create_dir_all(parent).map_err(|err| format!("创建安装日志目录失败：{err}"))?;
+    let mut text =
+        serde_json::to_vec(journal).map_err(|err| format!("序列化安装日志失败：{err}"))?;
+    text.push(b'\n');
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| format!("打开安装日志失败：{err}"))?;
+    file.write_all(&text)
+        .and_then(|_| file.sync_all())
+        .map_err(|err| format!("写入安装日志失败：{err}"))?;
+    Ok(())
+}
+
+fn write_install_journal(
+    app_data: &Path,
+    temp_dir: &Path,
+    final_dir: Option<&Path>,
+) -> Result<(), String> {
+    append_install_journal(
+        app_data,
+        &InstallJournal {
+            pid: std::process::id(),
+            temp_dir: display_path(temp_dir),
+            final_dir: final_dir.map(display_path),
+            in_place: None,
+        },
+    )
+}
+
+/// 原地更新的提交日志。final_dir 留空：目标目录是用户既有目录，
+/// 绝不能走普通安装恢复里「未登记目录删除」的分支。
+pub(crate) fn write_in_place_update_journal(
+    app_data: &Path,
+    temp_dir: &Path,
+    target_root: &Path,
+    backup_dir: &Path,
+    runtime_id: &str,
+    target_tag: &str,
+) -> Result<(), String> {
+    append_install_journal(
+        app_data,
+        &InstallJournal {
+            pid: std::process::id(),
+            temp_dir: display_path(temp_dir),
+            final_dir: None,
+            in_place: Some(InPlaceUpdateJournal {
+                target_root: display_path(target_root),
+                backup_dir: display_path(backup_dir),
+                registered: false,
+                runtime_id: runtime_id.to_string(),
+                target_tag: target_tag.to_string(),
+            }),
+        },
+    )
+}
+
+/// 登记保存成功后立刻落盘 registered 标记，再允许清理备份与日志；
+/// 两步之间崩溃时，恢复只清理不回退，避免「文件新、登记旧」被倒转。
+pub(crate) fn mark_in_place_registered(app_data: &Path) -> Result<(), String> {
+    let path = install_journal_path(app_data);
+    let text = fs::read_to_string(&path).map_err(|err| format!("读取安装日志失败：{err}"))?;
+    let mut journal = text
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<InstallJournal>(line).ok())
+        .ok_or_else(|| "安装日志缺失或损坏，无法标记登记完成。".to_string())?;
+    let in_place = journal
+        .in_place
+        .as_mut()
+        .ok_or_else(|| "安装日志不是原地更新日志。".to_string())?;
+    in_place.registered = true;
+    append_install_journal(app_data, &journal)
+}
+
+fn clear_install_journal(app_data: &Path) {
+    let _ = fs::remove_file(install_journal_path(app_data));
+}
+
+fn install_journal_paths_are_safe(temp_dir: &Path, final_dir: Option<&Path>) -> bool {
+    if !temp_dir.is_absolute() {
+        return false;
+    }
+    let Some(temp_name) = temp_dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !temp_name.starts_with(".oh-my-llama-install-") {
+        return false;
+    }
+    match final_dir {
+        None => true,
+        Some(final_dir) => {
+            final_dir.is_absolute()
+                && final_dir != temp_dir
+                && final_dir.file_name().is_some()
+                && final_dir.parent() == temp_dir.parent()
+        }
+    }
+}
+
+fn remove_dir_all_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("删除 {} 失败：{err}", path.display())),
+    }
+}
+
+fn cleanup_stale_install_dirs(parent: &Path) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix(".oh-my-llama-install-") else {
+            continue;
+        };
+        let Some(pid) = rest
+            .split('-')
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !crate::is_process_running(Some(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// 恢复一次被中断的原地更新：登记已保存（registered 标记，或清单里该条目的
+/// source.tag 已是目标 tag——覆盖 save_store 成功后标记落盘前崩溃的窗口）只清理现场；
+/// 否则按备份目录内容还原旧文件（幂等，可反复重试）。还原或清理失败时保留日志。
+pub(crate) fn recover_in_place_update_journal(
+    app_data: &Path,
+    temp_dir: &Path,
+    in_place: &InPlaceUpdateJournal,
+) -> Result<(), String> {
+    let target_root = PathBuf::from(&in_place.target_root);
+    let backup_dir = PathBuf::from(&in_place.backup_dir);
+    if !target_root.is_absolute() || !backup_dir.is_absolute() {
+        return Err("原地更新日志目录无效。".to_string());
+    }
+    // backup_dir 的父目录必须是 temp_dir：日志被篡改时拒绝按任意路径搬文件。
+    let backup_parent = backup_dir
+        .parent()
+        .ok_or_else(|| "原地更新日志备份目录无效。".to_string())?;
+    if crate::path_key(&display_path(backup_parent)) != crate::path_key(&display_path(temp_dir)) {
+        return Err("原地更新日志备份目录无效。".to_string());
+    }
+    let mut registered = in_place.registered;
+    if !registered && !in_place.runtime_id.is_empty() && !in_place.target_tag.is_empty() {
+        let runtime_path = store_path(app_data);
+        let _guard = RUNTIME_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store = load_store_checked(&runtime_path)?;
+        registered = store.runtimes.iter().any(|entry| {
+            entry.id == in_place.runtime_id
+                && entry
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.tag.eq_ignore_ascii_case(&in_place.target_tag))
+        });
+    }
+    if !registered {
+        undo_overlay(&target_root, &backup_dir)?;
+    }
+    remove_dir_all_if_exists(temp_dir)
+}
+
+/// 启动时修复上次进程被强制终止留下的安装现场：已登记目录保留，未登记目录删除。
+pub(crate) fn recover_interrupted_install() {
+    let Ok(app_data) = crate::resolve_app_data() else {
+        return;
+    };
+    let journal_path = install_journal_path(&app_data);
+    if let Ok(text) = fs::read_to_string(&journal_path) {
+        let journal = text
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<InstallJournal>(line).ok());
+        if let Some(journal) = journal {
+            if journal.pid != 0
+                && journal.pid != std::process::id()
+                && crate::is_process_running(Some(journal.pid))
+            {
+                return;
+            }
+            let temp_dir = PathBuf::from(journal.temp_dir);
+            let final_dir = journal.final_dir.as_deref().map(PathBuf::from);
+            if install_journal_paths_are_safe(&temp_dir, final_dir.as_deref()) {
+                if let Some(in_place) = journal.in_place.as_ref() {
+                    if let Err(err) =
+                        recover_in_place_update_journal(&app_data, &temp_dir, in_place)
+                    {
+                        eprintln!("恢复更新现场失败，保留日志供下次重试：{err}");
+                        return;
+                    }
+                    let _ = fs::remove_file(journal_path);
+                } else {
+                    let final_registered = if let Some(final_dir) = final_dir.as_ref() {
+                        let path = store_path(&app_data);
+                        let _guard = RUNTIME_STORE_LOCK
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match load_store_checked(&path) {
+                            Ok(store) => {
+                                let final_key = crate::path_key(&display_path(final_dir));
+                                store
+                                    .runtimes
+                                    .iter()
+                                    .any(|entry| crate::path_key(&entry.root) == final_key)
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "恢复安装现场时读取运行时清单失败，保留目录和日志：{err}"
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if let Err(err) = remove_dir_all_if_exists(&temp_dir) {
+                        eprintln!("恢复安装现场失败，保留日志供下次重试：{err}");
+                        return;
+                    }
+                    if let Some(final_dir) = final_dir {
+                        if !final_registered {
+                            if let Err(err) = remove_dir_all_if_exists(&final_dir) {
+                                eprintln!("恢复安装现场失败，保留日志供下次重试：{err}");
+                                return;
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(journal_path);
+                }
+            }
+        } else {
+            let _ = fs::remove_file(journal_path);
+        }
+    }
+    if let Ok(root) = install_root() {
+        cleanup_stale_install_dirs(&root);
+    }
+}
+
+struct InstallControl<'a> {
+    task_id: &'a str,
+    cancel: &'a AtomicBool,
+}
+
 fn install_blocking(
     app: tauri::AppHandle,
     resolved: &ResolvedSource,
     tag: &str,
     asset_name: &str,
     parent_dir: &str,
-    cancel: &AtomicBool,
+    control: &InstallControl<'_>,
 ) -> Result<InstallRuntimeResult, String> {
     if parent_dir.trim().is_empty() {
         return Err("请选择安装位置。".to_string());
     }
     let parent = PathBuf::from(parent_dir.trim());
+    if !parent.is_absolute() {
+        return Err("安装位置必须使用绝对路径。".to_string());
+    }
     fs::create_dir_all(&parent).map_err(|err| format!("创建安装目录失败：{err}"))?;
+    let parent = fs::canonicalize(&parent).map_err(|err| format!("解析安装位置失败：{err}"))?;
     if !parent.is_dir() {
         return Err("安装位置不是目录。".to_string());
     }
 
-    install_with_cancel(&app, resolved, tag, asset_name, &parent, cancel)
+    install_with_cancel(&app, resolved, tag, asset_name, &parent, control)
 }
 
 fn install_with_cancel(
@@ -2319,10 +3402,39 @@ fn install_with_cancel(
     tag: &str,
     asset_name: &str,
     parent: &Path,
-    cancel: &AtomicBool,
+    control: &InstallControl<'_>,
 ) -> Result<InstallRuntimeResult, String> {
     // 安装时始终重新读取精确 tag，避免列表缓存中的 prerelease 标记过期导致通道登记错误。
     let release = fetch_release(&resolved.repo, tag)?;
+    install_release_with_cancel(
+        app,
+        resolved,
+        &release,
+        asset_name,
+        parent,
+        control,
+        InstallMode::Register,
+    )
+}
+
+/// Register：解压后落盘为独立新目录并登记；StageOnly：只下载、解压、自检，
+/// 包留在临时目录里供原地覆盖使用，不登记、不删临时目录（由调用方负责收尾）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallMode {
+    Register,
+    StageOnly,
+}
+
+fn install_release_with_cancel(
+    app: &tauri::AppHandle,
+    resolved: &ResolvedSource,
+    release: &GhRelease,
+    asset_name: &str,
+    parent: &Path,
+    control: &InstallControl<'_>,
+    mode: InstallMode,
+) -> Result<InstallRuntimeResult, String> {
+    let cancel = control.cancel;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
     }
@@ -2341,35 +3453,51 @@ fn install_with_cancel(
         return Err("所选安装包不适用于当前平台。".to_string());
     }
     verify_github_url(&resolved.repo, &main.browser_download_url)?;
-    let cudart = find_cudart_asset(&release, &main).cloned();
+    let cudart = find_cudart_asset(release, &main).cloned();
     if let Some(ref extra) = cudart {
         verify_github_url(&resolved.repo, &extra.browser_download_url)?;
     }
 
+    cleanup_stale_install_dirs(parent);
+    let app_data =
+        crate::resolve_app_data().map_err(|err| format!("定位应用数据目录失败：{err}"))?;
     let temp = parent.join(format!(
-        ".oh-my-llama-install-{}",
-        chrono::Utc::now().timestamp_millis()
+        ".oh-my-llama-install-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
-    fs::create_dir_all(&temp).map_err(|err| format!("创建临时目录失败：{err}"))?;
+    write_install_journal(&app_data, &temp, None)?;
+    if let Err(err) = fs::create_dir_all(&temp) {
+        clear_install_journal(&app_data);
+        return Err(format!("创建临时目录失败：{err}"));
+    }
     let outcome = install_into(
         app,
         resolved,
-        &release,
+        release,
         &main,
         cudart.as_ref(),
         InstallDirs {
             temp: &temp,
             parent,
+            mode,
         },
-        cancel,
+        control,
     );
-    let _ = fs::remove_dir_all(&temp);
+    // StageOnly 成功时保留临时目录（包在里面），由调用方在覆盖提交后统一清理；
+    // 失败仍立即清理，不留半成品。清理失败时保留日志，交给启动恢复重试删除。
+    if (mode == InstallMode::Register || outcome.is_err())
+        && remove_dir_all_if_exists(&temp).is_ok()
+    {
+        clear_install_journal(&app_data);
+    }
     outcome
 }
 
 struct InstallDirs<'a> {
     temp: &'a Path,
     parent: &'a Path,
+    mode: InstallMode,
 }
 
 fn install_into(
@@ -2379,8 +3507,9 @@ fn install_into(
     main: &GhAsset,
     cudart: Option<&GhAsset>,
     dirs: InstallDirs<'_>,
-    cancel: &AtomicBool,
+    control: &InstallControl<'_>,
 ) -> Result<InstallRuntimeResult, String> {
+    let cancel = control.cancel;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
     }
@@ -2480,36 +3609,58 @@ fn install_into(
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消安装。".to_string());
     }
-    let final_dir = unique_dir(dirs.parent, &safe_folder_name(&main.name));
-    fs::rename(&package_root, &final_dir).map_err(|err| format!("移动安装目录失败：{err}"))?;
+    let staged_exe = package_root.join(&relative_exe);
+    let probe = probe_version(&staged_exe);
+    let self_check_passed = probe.ok;
+    let warning = if !probe.ok {
+        if probe.error.trim().is_empty() {
+            "安装完成，但启动程序自检失败，请检查是否缺少运行库。".to_string()
+        } else {
+            format!("安装完成，但启动程序自检失败：{}", probe.error)
+        }
+    } else {
+        String::new()
+    };
+    let backend = asset_backend(&main.name);
+    let mut name = format!("{} {}", resolved.name, release.tag_name);
+    let label = asset_label(&main.name);
+    if !label.is_empty() {
+        name.push_str(" · ");
+        name.push_str(&label);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消安装。".to_string());
+    }
+    let register = dirs.mode == InstallMode::Register;
+    if register {
+        begin_runtime_install_commit(control.task_id)?;
+        ProgressSink::new(app.clone(), &resolved.id, &main.name, steps, steps).phase("commit");
+    }
+
+    let final_dir = if register {
+        unique_dir(dirs.parent, &safe_folder_name(&main.name))
+    } else {
+        package_root.to_path_buf()
+    };
+    let app_data = crate::resolve_app_data()?;
+    if register {
+        write_install_journal(&app_data, dirs.temp, Some(&final_dir))?;
+        fs::rename(&package_root, &final_dir).map_err(|err| format!("移动安装目录失败：{err}"))?;
+    }
 
     let outcome = (|| -> Result<InstallRuntimeResult, String> {
         let exe_path = final_dir.join(&relative_exe);
-        let probe = probe_version(&exe_path);
-        let warning = if !probe.ok {
-            if probe.error.trim().is_empty() {
-                "安装完成，但启动程序自检失败，请检查是否缺少运行库。".to_string()
-            } else {
-                format!("安装完成，但启动程序自检失败：{}", probe.error)
-            }
-        } else {
-            String::new()
-        };
-        let backend = asset_backend(&main.name);
-
-        let app_data = crate::resolve_app_data()?;
-        let store_file = store_path(&app_data);
-        let _guard = RUNTIME_STORE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut store = load_store_checked(&store_file)?;
-        let mut name = format!("{} {}", resolved.name, release.tag_name);
-        let label = asset_label(&main.name);
-        if !label.is_empty() {
-            name.push_str(" · ");
-            name.push_str(&label);
+        let mut id = String::new();
+        let mut pending_store = None;
+        if register {
+            let store_file = store_path(&app_data);
+            let guard = RUNTIME_STORE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let store = load_store_checked(&store_file)?;
+            id = unique_id(&name, &store.runtimes);
+            pending_store = Some((store_file, guard, store));
         }
-        let id = unique_id(&name, &store.runtimes);
         let entry = RuntimeEntry {
             id,
             name,
@@ -2531,11 +3682,15 @@ fn install_into(
             }),
             added_at: chrono::Utc::now().timestamp(),
         };
-        store.runtimes.push(entry.clone());
-        save_store(&store_file, &store)?;
-        drop(_guard);
-        let sink = ProgressSink::new(app.clone(), &resolved.id, &main.name, steps, steps);
-        sink.phase("done");
+        if let Some((store_file, guard, mut store)) = pending_store {
+            store.runtimes.push(entry.clone());
+            save_store(&store_file, &store)?;
+            drop(guard);
+        }
+        if register {
+            let sink = ProgressSink::new(app.clone(), &resolved.id, &main.name, steps, steps);
+            sink.phase("done");
+        }
         Ok(InstallRuntimeResult {
             runtime: RuntimeView {
                 entry,
@@ -2544,6 +3699,8 @@ fn install_into(
                 used_by: Vec::new(),
             },
             warning,
+            self_check_passed,
+            temp_dir: dirs.temp.to_path_buf(),
         })
     })();
     if outcome.is_err() {

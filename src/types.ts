@@ -282,7 +282,7 @@ export interface SourceRelease {
 export interface RuntimeInstallProgress {
   source_id: string;
   asset: string;
-  // download | extract | done
+  // download | extract | done | commit
   phase: string;
   received: number;
   total: number;
@@ -293,6 +293,34 @@ export interface RuntimeInstallProgress {
 export interface InstallRuntimeResult {
   runtime: RuntimeView;
   warning: string;
+  self_check_passed: boolean;
+}
+
+export interface UpdateRuntimeResult {
+  runtime: RuntimeView;
+  warning: string;
+}
+
+export type RuntimeTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface RuntimeTask {
+  id: string;
+  kind: 'update' | 'download';
+  key: string;
+  title: string;
+  subtitle: string;
+  status: RuntimeTaskStatus;
+  progress: RuntimeInstallProgress | null;
+  error?: string;
+  cancelError?: string;
+  cancelRequested?: boolean;
+  runtimeId?: string;
+  runtimeExePath?: string;
+  tag: string;
+  sourceId?: string | null;
+  repo?: string | null;
+  assetName?: string;
+  parentDir?: string;
 }
 
 export type RuntimeUpdateChannel = 'stable' | 'prerelease';

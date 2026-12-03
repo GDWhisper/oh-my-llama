@@ -6,6 +6,7 @@ import type {
   RuntimeUpdateChannel,
   RuntimeUpdateCheck,
   RuntimeView,
+  UpdateRuntimeResult,
 } from '../types';
 
 export interface RuntimeSourceInput {
@@ -153,6 +154,17 @@ export function useRuntimes() {
     [],
   );
 
+  const updateVersion = useCallback(
+    async (id: string, tag: string, taskId: string) => {
+      try {
+        return await invoke<UpdateRuntimeResult>('update_runtime_version', { id, tag, taskId });
+      } finally {
+        await refresh();
+      }
+    },
+    [refresh],
+  );
+
   return {
     runtimes,
     loading,
@@ -166,6 +178,7 @@ export function useRuntimes() {
     remove,
     probe,
     checkUpdate,
+    updateVersion,
     setKind,
     migrateConfigs,
   };
