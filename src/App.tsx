@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useServer } from './hooks/useServer';
 import { useRuntimes } from './hooks/useRuntimes';
+import { useRuntimeUpdateChecks } from './hooks/useRuntimeUpdateChecks';
 import { useRuntimeTasks } from './hooks/useRuntimeTasks';
 import { pathKey } from './lib/runtimeUtils';
 import { ControlPanel } from './components/ControlPanel';
@@ -69,6 +70,8 @@ export default function App() {
   const server = useServer();
   // 在顶层持有版本列表：运行页与版本页共用同一份实时数据，切页无闪烁且增删改立即同步。
   const runtimesState = useRuntimes();
+  // 更新检查结果同样挂在顶层：切页卸载版本视图不丢已查到的结果。
+  const updateChecksState = useRuntimeUpdateChecks(runtimesState.runtimes);
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const updater = useUpdater();
   // 一级视图：运行（配置/日志）与版本（运行时登记表）。
@@ -730,6 +733,7 @@ export default function App() {
               saving={saving}
               runtimesState={runtimesState}
               runtimeTasks={runtimeTasks}
+              updateChecksState={updateChecksState}
               exitPromptOpen={runtimeExitPromptOpen}
               closePromptOpen={closePromptOpen}
               onApply={applyRuntime}

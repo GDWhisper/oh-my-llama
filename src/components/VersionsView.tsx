@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { useI18n, type MessageKey } from '../i18n';
 import type { useRuntimes } from '../hooks/useRuntimes';
 import type { RuntimeTasksApi } from '../hooks/useRuntimeTasks';
+import type { RuntimeUpdateChecksApi } from '../hooks/useRuntimeUpdateChecks';
 import { formatBytes, meaningfulFolderName, parentDirOf, pathKey } from '../lib/runtimeUtils';
 import { canOfferRuntimeUpdate } from '../lib/runtimeUpdate';
 import { serverStatusState } from '../lib/statusState';
@@ -18,7 +19,6 @@ import type { ToastTone } from './Toast';
 import type {
   RuntimeUpdateAssets,
   RuntimeUpdateChannel,
-  RuntimeUpdateCheck,
   RuntimeView,
   ServerConfig,
   ServerStatus,
@@ -38,6 +38,7 @@ interface Props {
   saving: boolean;
   runtimesState: RuntimesHook;
   runtimeTasks: RuntimeTasksApi;
+  updateChecksState: RuntimeUpdateChecksApi;
   exitPromptOpen: boolean;
   closePromptOpen: boolean;
   onApply: (exePath: string) => Promise<void>;
@@ -68,6 +69,7 @@ export function VersionsView({
   saving,
   runtimesState,
   runtimeTasks,
+  updateChecksState,
   exitPromptOpen,
   closePromptOpen,
   onApply,
@@ -114,18 +116,15 @@ export function VersionsView({
   const [migrating, setMigrating] = useState(false);
 
   const [probingId, setProbingId] = useState<string | null>(null);
-  const [checkingIds, setCheckingIds] = useState<Record<string, number>>({});
-  const [updateChecks, setUpdateChecks] = useState<Record<string, RuntimeUpdateCheck>>({});
-  const runtimeChannelsRef = useRef<Record<string, RuntimeUpdateChannel>>(
-    Object.fromEntries(
-      runtimes.map((runtime) => [
-        runtime.id,
-        runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable',
-      ]),
-    ),
-  );
-  const updateRequestSessionRef = useRef(0);
-  const runtimeRequestEpochRef = useRef<Record<string, number>>({});
+  const {
+    checkingIds,
+    updateChecks,
+    invalidate: invalidateRuntimeRequest,
+    clearChecks,
+    beginCheck,
+    finishCheck,
+    recordCheck,
+  } = updateChecksState;
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [adopting, setAdopting] = useState(false);
   const [updateTaskId, setUpdateTaskId] = useState<string | null>(null);
@@ -168,33 +167,8 @@ export function VersionsView({
       (task) => task.kind === 'update' && task.status === 'succeeded' && task.runtimeId,
     );
     if (succeeded.length === 0) return;
-    setUpdateChecks((prev) => {
-      const next = { ...prev };
-      let changed = false;
-      for (const task of succeeded) {
-        if (task.runtimeId && next[task.runtimeId]) {
-          delete next[task.runtimeId];
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [runtimeTasks.tasks]);
-
-  useEffect(() => {
-    runtimeChannelsRef.current = Object.fromEntries(
-      runtimes.map((runtime) => [
-        runtime.id,
-        runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable',
-      ]),
-    );
-  }, [runtimes]);
-
-  useEffect(() => {
-    return () => {
-      updateRequestSessionRef.current += 1;
-    };
-  }, []);
+    clearChecks(succeeded.map((task) => task.runtimeId as string));
+  }, [runtimeTasks.tasks, clearChecks]);
 
   const currentPath = config.llama_server_path.trim();
   const currentKey = pathKey(currentPath);
@@ -297,17 +271,6 @@ export function VersionsView({
     return () => window.removeEventListener('keydown', onKey);
   }, [removeTarget, removing]);
 
-  const invalidateRuntimeRequest = (runtimeId: string) => {
-    runtimeRequestEpochRef.current[runtimeId] =
-      (runtimeRequestEpochRef.current[runtimeId] ?? 0) + 1;
-    setCheckingIds((prev) => {
-      if (prev[runtimeId] === undefined) return prev;
-      const next = { ...prev };
-      delete next[runtimeId];
-      return next;
-    });
-  };
-
   const handleApply = async (runtime: RuntimeView) => {
     setApplyingId(runtime.id);
     try {
@@ -322,12 +285,6 @@ export function VersionsView({
     setProbingId(runtime.id);
     try {
       const result = await probe(runtime.id);
-      setUpdateChecks((prev) => {
-        if (!prev[runtime.id]) return prev;
-        const next = { ...prev };
-        delete next[runtime.id];
-        return next;
-      });
       if (!result.ok) showToast(t('versions.probeFailed', { error: result.error }), 'error');
       else if (result.build) showToast(t('versions.probeOk', { build: result.build }), 'success');
       else showToast(t('versions.probeNoVersion'), 'info');
@@ -357,12 +314,6 @@ export function VersionsView({
     setRemoving(true);
     try {
       await remove(target.id, shouldDelete);
-      setUpdateChecks((prev) => {
-        if (!prev[target.id]) return prev;
-        const next = { ...prev };
-        delete next[target.id];
-        return next;
-      });
       showToast(
         target.managed ? t('versions.uninstalled', { name: target.name }) : t('versions.removed'),
         'success',
@@ -424,12 +375,6 @@ export function VersionsView({
 
   const openEditDialog = (runtime: RuntimeView, focusSource = false) => {
     invalidateRuntimeRequest(runtime.id);
-    setUpdateChecks((prev) => {
-      if (!prev[runtime.id]) return prev;
-      const next = { ...prev };
-      delete next[runtime.id];
-      return next;
-    });
     setEditingRuntime(runtime);
     setEditingFocusSource(focusSource);
     setDialogOpen(true);
@@ -447,14 +392,7 @@ export function VersionsView({
     }
     const requestChannel: RuntimeUpdateChannel =
       runtime.update_channel === 'prerelease' ? 'prerelease' : 'stable';
-    const requestSession = updateRequestSessionRef.current;
-    const requestEpoch = (runtimeRequestEpochRef.current[runtime.id] ?? 0) + 1;
-    runtimeRequestEpochRef.current[runtime.id] = requestEpoch;
-    const isCurrentRequest = () =>
-      requestSession === updateRequestSessionRef.current &&
-      requestChannel === runtimeChannelsRef.current[runtime.id] &&
-      requestEpoch === (runtimeRequestEpochRef.current[runtime.id] ?? 0);
-    setCheckingIds((prev) => ({ ...prev, [runtime.id]: requestEpoch }));
+    const { requestEpoch, isCurrentRequest } = beginCheck(runtime.id);
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
     try {
       const timeout = new Promise<never>((_, reject) => {
@@ -464,9 +402,13 @@ export function VersionsView({
         );
       });
       const res = await Promise.race([checkUpdate(runtime.id), timeout]);
-      if (!isCurrentRequest() || res.runtime_id !== runtime.id || res.channel !== requestChannel)
+      if (
+        !isCurrentRequest(requestChannel) ||
+        res.runtime_id !== runtime.id ||
+        res.channel !== requestChannel
+      )
         return;
-      setUpdateChecks((prev) => ({ ...prev, [runtime.id]: res }));
+      recordCheck(runtime.id, res);
       if (res.status === 'up_to_date') {
         showToast(t('versions.upToDate', { tag: res.latest_tag }), 'success');
       } else if (res.status === 'update_available') {
@@ -479,15 +421,10 @@ export function VersionsView({
         showToast(t('versions.updateNoReleases'), 'info');
       }
     } catch (err) {
-      if (isCurrentRequest()) showToast(String(err), 'error');
+      if (isCurrentRequest(requestChannel)) showToast(String(err), 'error');
     } finally {
       if (timeoutId !== null) clearTimeout(timeoutId);
-      setCheckingIds((prev) => {
-        if (prev[runtime.id] !== requestEpoch) return prev;
-        const next = { ...prev };
-        delete next[runtime.id];
-        return next;
-      });
+      finishCheck(runtime.id, requestEpoch);
     }
   };
 
@@ -942,13 +879,7 @@ export function VersionsView({
         }}
         onSaved={(mode) => {
           if (editingRuntime) {
-            const editedId = editingRuntime.id;
-            setUpdateChecks((prev) => {
-              if (!prev[editedId]) return prev;
-              const next = { ...prev };
-              delete next[editedId];
-              return next;
-            });
+            clearChecks([editingRuntime.id]);
           }
           void refresh();
           showToast(mode === 'edit' ? t('versions.updated') : t('versions.added'), 'success');
