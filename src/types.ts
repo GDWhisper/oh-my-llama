@@ -60,6 +60,8 @@ export interface ServerStatus {
   port: number;
   host: string;
   url: string;
+  // 本应用当前拉起的启动程序路径（未运行/外部服务为空串），用于对比运行中版本与当前配置。
+  exe_path: string;
 }
 
 // 多配置管理：默认配置（只读模板）+ 命名配置库 + 当前选中名。
@@ -105,7 +107,7 @@ export interface PerfSnapshot {
 }
 
 // 应用级设置（与服务器启动配置 ServerConfig 解耦）。
-// update_proxy 留空 = 更新直连；填写 = 仅走该代理地址。
+// update_proxy 留空 = 更新与版本下载直连；填写 = 两者都走该代理地址。
 // auto_check_updates = 启动时是否自动检查更新（不打扰：仅提示+徽标，绝不静默安装）。
 // recent_servers = 本机用过的 llama-server 可执行文件路径（索引 0 最近用过），供路径输入框给候选。
 // recent_model_dirs = 本机用过的模型目录（与 recent_servers 同款 MRU 机制），供模型目录输入框给候选。
@@ -142,6 +144,31 @@ export interface AppSettings {
   // 手动开关的时长：0 = 永久，正数 = 分钟数；keep_awake_until 是定时的绝对到期 Unix 秒。
   keep_awake_duration_minutes: number;
   keep_awake_until: number | null;
+  // GitHub API 认证模式：none | gh_cli | token；github_token 仅用于 token 模式。
+  github_auth_mode: string;
+  github_auto_authorize_gh: boolean;
+  github_token: string;
+}
+
+export type GithubAuthMode = 'none' | 'gh_cli' | 'token';
+
+export interface GithubAuthStatus {
+  mode: GithubAuthMode | string;
+  has_token: boolean;
+  token_preview: string;
+  auto_authorize_gh: boolean;
+}
+
+export interface GithubRateLimit {
+  limit: number;
+  remaining: number;
+  reset: number;
+}
+
+export interface GithubAuthCheckResult {
+  status: GithubAuthStatus;
+  rate_limit: GithubRateLimit | null;
+  warning: string;
 }
 
 export type UiTheme = 'default' | 'parchment';
@@ -153,4 +180,174 @@ export type UiTheme = 'default' | 'parchment';
 export interface PathCandidate {
   path: string;
   used_by_config: boolean;
+}
+
+// ── 运行时（llama.cpp 构建）登记表 ─────────────────────────────────────
+// 官方构建与各类 fork 统一建模：身份 = root + exe，build / version_line 只是展示字段
+// （fork 的 --version 可能不存在或格式不同，不能作为主键）。
+export interface RuntimeSource {
+  // manual | github | archive（B 阶段的自定义下载源复用这组字段）
+  kind: string;
+  repo: string;
+  tag: string;
+  url: string;
+}
+
+export interface RuntimeEntry {
+  id: string;
+  name: string;
+  // 构建家族，自由文本（llama.cpp / ik_llama.cpp / ...），不维护枚举表
+  family: string;
+  // official | fork | custom，仅用于筛选与徽章
+  kind: string;
+  // 绝对路径（/ 分隔）
+  root: string;
+  // 相对 root 的启动程序路径（也允许绝对路径）
+  exe: string;
+  // 本应用下载解压的目录才允许删除文件；手工登记的引用型目录恒为 false
+  managed: boolean;
+  build: string;
+  version_line: string;
+  commit: string;
+  backend: string;
+  update_channel: RuntimeUpdateChannel;
+  source: RuntimeSource | null;
+  added_at: number;
+}
+
+// 列表项：清单字段 + 现场校验结果。
+export interface RuntimeView extends RuntimeEntry {
+  exe_path: string;
+  missing: boolean;
+  // 仍指向该启动程序的命名配置
+  used_by: string[];
+}
+
+// `--version` 探测结果。ok = 进程正常结束，不代表一定读到了版本号。
+export interface RuntimeProbe {
+  ok: boolean;
+  build: string;
+  commit: string;
+  version_line: string;
+  error: string;
+}
+
+// 选中目录后的扫描结果：auto 为空表示按约定名字没找到启动程序，需用户手动指定。
+export interface RuntimeDetect {
+  root: string;
+  candidates: string[];
+  auto: string | null;
+  probe: RuntimeProbe | null;
+  backend: string;
+}
+
+// 内置下载来源（官方 + 社区分支）。id 与后端 sources.rs 的 SOURCES 对齐。
+export interface RuntimeSourceInfo {
+  id: string;
+  name: string;
+  repo: string;
+  family: string;
+  kind: string;
+}
+
+export interface RuntimeSourcesView {
+  sources: RuntimeSourceInfo[];
+  // 默认安装父目录：%LOCALAPPDATA%/OhMyLlama/runtimes
+  install_root: string;
+  recommended_backends: string[];
+  gpu_summary: string;
+}
+
+// 某个 release 下按当前平台过滤后的安装包。
+export interface SourceAsset {
+  name: string;
+  // 面向用户的后端标签（CPU / CUDA 12.4 / Vulkan / ROCm gfx110X；通用包为空串）
+  label: string;
+  size: number;
+  extra_size: number;
+  url: string;
+  backend: string;
+  recommended: boolean;
+  // 与当前已装版本的后端版本一致（更新选包弹窗用）；下载场景恒为 false。
+  current?: boolean;
+}
+
+export interface SourceRelease {
+  tag: string;
+  name: string;
+  published_at: string;
+  prerelease: boolean;
+  assets: SourceAsset[];
+}
+
+// 下载/解压进度事件（runtime-install://progress）。
+export interface RuntimeInstallProgress {
+  source_id: string;
+  asset: string;
+  // download | extract | done | commit
+  phase: string;
+  received: number;
+  total: number;
+  step: number;
+  steps: number;
+}
+
+export interface InstallRuntimeResult {
+  runtime: RuntimeView;
+  warning: string;
+  self_check_passed: boolean;
+}
+
+export interface UpdateRuntimeResult {
+  runtime: RuntimeView;
+  warning: string;
+}
+
+// list_runtime_update_assets：更新到目标 tag 的可选安装包。
+// auto_name 非空表示身份线索能唯一确定、无需用户选择。
+export interface RuntimeUpdateAssets {
+  tag: string;
+  auto_name: string;
+  assets: SourceAsset[];
+}
+
+export type RuntimeTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface RuntimeTask {
+  id: string;
+  kind: 'update' | 'download';
+  key: string;
+  title: string;
+  subtitle: string;
+  status: RuntimeTaskStatus;
+  progress: RuntimeInstallProgress | null;
+  error?: string;
+  cancelError?: string;
+  cancelRequested?: boolean;
+  runtimeId?: string;
+  runtimeExePath?: string;
+  tag: string;
+  sourceId?: string | null;
+  repo?: string | null;
+  assetName?: string;
+  parentDir?: string;
+}
+
+export type RuntimeUpdateChannel = 'stable' | 'prerelease';
+
+export interface RuntimeUpdateCheck {
+  runtime_id: string;
+  repo: string;
+  channel: RuntimeUpdateChannel;
+  current_tag: string;
+  current_build: string;
+  latest_tag: string;
+  latest_name: string;
+  published_at: string;
+  prerelease: boolean;
+  release_url: string;
+  status:
+    'up_to_date' | 'update_available' | 'older_than_current' | 'unknown_current' | 'no_releases';
+  matched_by_build: boolean;
+  has_compatible_assets: boolean;
 }

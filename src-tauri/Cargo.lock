@@ -1163,6 +1163,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07bbe89c50d7a535e539b8c17bc0b49bdb77747034daa8087407d655f3f7cc1d"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -2577,10 +2578,13 @@ name = "oh-my-llama"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "flate2",
  "keepawake",
  "libc",
  "nvml-wrapper",
  "portable-pty",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sysinfo",
@@ -2592,6 +2596,7 @@ dependencies = [
  "tauri-plugin-updater",
  "toml 1.1.2+spec-1.1.0",
  "windows-sys 0.59.0",
+ "zip",
 ]
 
 [[package]]
@@ -3079,6 +3084,7 @@ checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -5816,6 +5822,7 @@ checksum = "caa8cd6af31c3b31c6631b8f483848b91589021b28fffe50adada48d4f4d2ed1"
 dependencies = [
  "arbitrary",
  "crc32fast",
+ "flate2",
  "indexmap 2.14.0",
  "memchr",
 ]

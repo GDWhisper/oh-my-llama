@@ -1,12 +1,15 @@
-import type { ServerConfig, ServerStatus } from '../types';
+import type { RuntimeView, ServerConfig, ServerStatus } from '../types';
 import { modelBasename } from '../lib/advanced';
+import { fileBaseName, formatBuildLabel, pathKey } from '../lib/runtimeUtils';
 import { serverStatusState } from '../lib/statusState';
 import { useI18n } from '../i18n';
 import { Button } from './Button';
+import { KindBadge } from './KindBadge';
 
 interface Props {
   status: ServerStatus | null;
   config: ServerConfig | null;
+  runtimes: RuntimeView[];
   modelMissing: boolean;
   modelSize: number | null;
   starting: boolean;
@@ -20,6 +23,7 @@ interface Props {
 export function ControlPanel({
   status,
   config,
+  runtimes,
   modelMissing,
   modelSize,
   starting,
@@ -30,6 +34,34 @@ export function ControlPanel({
   onOpenPreview,
 }: Props) {
   const { t } = useI18n();
+
+  // 将 exe 路径解析为已登记版本名（附带后端），未登记则回退到可执行文件名。
+  const describeRuntime = (exePath: string): string => {
+    const key = pathKey(exePath);
+    const matched = runtimes.find((rt) => pathKey(rt.exe_path) === key);
+    if (matched) {
+      return matched.backend ? `${matched.name} (${matched.backend})` : matched.name;
+    }
+    return fileBaseName(exePath) || exePath;
+  };
+
+  // 当前版本行与「llama.cpp 版本」卡片同源：名称 + 家族 · 构建号 · 后端，
+  // 已登记的版本再附官方/分支/自定义只读徽标；未登记路径只显示文件名。
+  const configuredExe = config?.llama_server_path.trim() ?? '';
+  const configuredKey = pathKey(configuredExe);
+  const configuredRuntime = configuredKey
+    ? runtimes.find((rt) => pathKey(rt.exe_path) === configuredKey)
+    : undefined;
+  const runtimeMeta = configuredRuntime
+    ? [
+        configuredRuntime.family,
+        formatBuildLabel(configuredRuntime.build),
+        configuredRuntime.backend,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
   // 当前模型小字提示：空路径显示"未选择"，文件不存在红字告警，否则显示当前模型文件名。
   // 置于服务控制内、预览地址上方，启动前即可看到将要加载哪个模型。
   let modelHint: string | undefined;
@@ -46,6 +78,10 @@ export function ControlPanel({
       modelHint = t('control.currentModel', { name: modelLabel });
     }
   }
+
+  const runningExe = status?.managed ? status.exe_path.trim() : '';
+  const runtimeMismatch =
+    Boolean(status?.managed && runningExe) && pathKey(runningExe) !== pathKey(configuredExe);
 
   // 是否禁用了 Web UI：自定义参数（extra_args 成对 [flag, value, ...]）中出现 --no-webui。
   const noWebui =
@@ -71,6 +107,28 @@ export function ControlPanel({
           >
             {modelHint}
             {modelSizeGb != null && <span className="model-size"> · {modelSizeGb} GB</span>}
+          </div>
+        )}
+        {config && (
+          <div className="field-hint control-hint control-runtime-line">
+            {configuredRuntime ? (
+              <>
+                {t('control.currentRuntime', { name: configuredRuntime.name })}
+                <KindBadge kind={configuredRuntime.kind} />
+                <span className="runtime-line-meta">
+                  {runtimeMeta || t('versions.buildUnknown')}
+                </span>
+              </>
+            ) : configuredExe ? (
+              t('control.currentRuntime', { name: describeRuntime(configuredExe) })
+            ) : (
+              t('control.runtimeNone')
+            )}
+          </div>
+        )}
+        {runtimeMismatch && (
+          <div className="field-hint control-hint field-hint-warn">
+            {t('control.runtimeRestartHint', { running: describeRuntime(runningExe) })}
           </div>
         )}
         <div className="preview-url">

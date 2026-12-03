@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useServer } from './hooks/useServer';
+import { useRuntimes } from './hooks/useRuntimes';
+import { useRuntimeUpdateChecks } from './hooks/useRuntimeUpdateChecks';
+import { useRuntimeTasks } from './hooks/useRuntimeTasks';
+import { pathKey } from './lib/runtimeUtils';
 import { ControlPanel } from './components/ControlPanel';
 import { LogPanel } from './components/LogPanel';
 import { BasicParamsPanel } from './components/BasicParamsPanel';
@@ -14,11 +18,13 @@ import { listenGuarded } from './lib/listenGuarded';
 import { serverStatusState } from './lib/statusState';
 import { useI18n } from './i18n';
 import { SettingsDialog } from './components/SettingsDialog';
+import { VersionsView } from './components/VersionsView';
 import { UpdateDialog } from './components/UpdateDialog';
 import { UpdateToast } from './components/UpdateToast';
 import { Toast } from './components/Toast';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { CloseBehaviorDialog } from './components/CloseBehaviorDialog';
+import { RuntimeTaskBadge, RuntimeTaskBar } from './components/RuntimeTaskBar';
 import { KeepAwakeCustomDialog } from './components/KeepAwakeCustomDialog';
 import { MetricsPanel } from './components/MetricsPanel';
 import { TitleBar } from './components/TitleBar';
@@ -62,8 +68,15 @@ export default function App() {
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const { t } = useI18n();
   const server = useServer();
+  // 在顶层持有版本列表：运行页与版本页共用同一份实时数据，切页无闪烁且增删改立即同步。
+  const runtimesState = useRuntimes();
+  // 更新检查结果同样挂在顶层：切页卸载版本视图不丢已查到的结果。
+  const updateChecksState = useRuntimeUpdateChecks(runtimesState.runtimes);
   // 更新（方案 A）：手动检查、下载可见且可取消、安装需显式确认。
   const updater = useUpdater();
+  // 一级视图：运行（配置/日志）与版本（运行时登记表）。
+  // 两个视图共用 header 与 useServer：切到版本页时服务状态轮询与日志接收不中断。
+  const [view, setView] = useState<'run' | 'versions'>('run');
 
   // 任务栏小窗是原生自绘（没有 webview，也就没有 i18n 环境）：标签由本窗口按当前语言
   // 注入，后端在收到之前用中文兜底。t 随语言变化换引用，故切语言会重推一次。
@@ -120,6 +133,8 @@ export default function App() {
     applyEnabled,
     setAdjustingAdvanced,
     handleSave,
+    saveRuntimeToActive,
+    reloadConfigsAfterMigrate,
     handleStart,
     handleStop,
     handleOpenPreview,
@@ -151,7 +166,7 @@ export default function App() {
   // 为空、top 回退 0、标题被配置管理卡片压住（看似"没吸顶"）。
   const configReady = config != null;
   useEffect(() => {
-    if (!configReady) return;
+    if (!configReady || view !== 'run') return;
     const el = document.querySelector<HTMLElement>('.config-manager');
     if (!el) return;
     const apply = () => {
@@ -161,7 +176,7 @@ export default function App() {
     const observer = new ResizeObserver(apply);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [configReady]);
+  }, [configReady, view]);
 
   // 切配置守卫：当前有未保存改动时，先弹二次确认而非静默丢弃（脏数据提示）。
   const [pendingSelect, setPendingSelect] = useState<string | null>(null);
@@ -288,6 +303,31 @@ export default function App() {
     invoke('resolve_close_choice', { minimize, remember }).catch(() => {});
   };
 
+  const [runtimeExitPromptOpen, setRuntimeExitPromptOpen] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listenGuarded(
+      'runtime-task-exit-prompt',
+      () => setRuntimeExitPromptOpen(true),
+      () => disposed,
+    ).then((stop) => {
+      if (stop) unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const resolveRuntimeExitPrompt = () => {
+    setRuntimeExitPromptOpen(false);
+    runtimeTasks.shutdown();
+    invoke('resolve_close_choice', { minimize: false, remember: false, force: true }).catch(
+      () => {},
+    );
+  };
+
   // 托盘「自定义…」：原生菜单没有输入框，后端点该项时唤起主窗并 emit，这里弹输入弹窗。
   const [keepAwakeCustomOpen, setKeepAwakeCustomOpen] = useState(false);
   useEffect(() => {
@@ -319,7 +359,74 @@ export default function App() {
     const text = configToCommand(source, registry);
     const name = activeName === 'default' ? t('config.default') : activeName;
     const ok = await copyToClipboard(text);
-    showToast(ok ? t('app.share.copiedNamed', { name }) : t('app.share.copyFailed'));
+    showToast(
+      ok ? t('app.share.copiedNamed', { name }) : t('app.share.copyFailed'),
+      ok ? 'success' : 'error',
+    );
+  };
+
+  // 版本页「应用 / 应用并保存」：
+  // 命名配置直接写入并保存 configs.toml；默认配置只读，写入编辑区并提示用户回运行页另存。
+  const applyRuntime = async (exePath: string) => {
+    if (!config) return;
+    if (activeName === 'default') {
+      setConfig((current) => (current ? { ...current, llama_server_path: exePath } : current));
+      showToast(t('versions.appliedDefault'), 'info');
+      return;
+    }
+    try {
+      await saveRuntimeToActive(exePath);
+      void runtimesState.refresh();
+      const runningDiffers =
+        !!status?.managed &&
+        status.exe_path.trim() !== '' &&
+        pathKey(status.exe_path) !== pathKey(exePath);
+      if (runningDiffers) {
+        showToast(t('versions.appliedSavedRestart', { name: activeName }), 'info');
+      } else {
+        showToast(t('versions.appliedSaved', { name: activeName }), 'success');
+      }
+    } catch (err) {
+      showToast(String(err), 'error');
+    }
+  };
+
+  const runtimeTasks = useRuntimeTasks({
+    updateVersion: runtimesState.updateVersion,
+    onUpdateSucceeded: (result) => {
+      // 原地更新：版本目录与启动程序路径不变，配置无需重新加载或改写。
+      const tag = result.runtime.source?.tag ?? '';
+      showToast(
+        result.warning
+          ? t('versions.updatedWithWarning', { tag, warning: result.warning })
+          : t('versions.updatedTo', { tag }),
+        result.warning ? 'info' : 'success',
+      );
+    },
+    onDownloadSucceeded: async (result) => {
+      await runtimesState.refresh();
+      showToast(
+        result.warning
+          ? t('versions.downloadedWithWarning', {
+              name: result.runtime.name,
+              warning: result.warning,
+            })
+          : t('versions.downloaded', { name: result.runtime.name }),
+        result.warning ? 'info' : 'success',
+      );
+    },
+  });
+
+  useEffect(() => {
+    invoke('set_runtime_queue_active', { active: runtimeTasks.hasActiveTasks }).catch(() => {});
+  }, [runtimeTasks.hasActiveTasks]);
+
+  const [runTaskDismissed, setRunTaskDismissed] = useState(false);
+
+  const openVersionsView = () => {
+    setView('versions');
+    void runtimesState.refresh();
+    void invoke('ensure_github_auto_auth').catch(() => {});
   };
 
   // 把解析出的套用计划真正写入配置：已知 flag 落到对应字段并启用高级键，
@@ -429,119 +536,233 @@ export default function App() {
   const statusState = serverStatusState(status, unresponsive);
   const statusText = t(`status.${statusState}`);
   const statusClass = statusState;
+  const runTerminalTaskCount = runtimeTasks.tasks.filter(
+    (task) => task.status === 'failed' || task.status === 'cancelled',
+  ).length;
+  const showRunTaskBadge =
+    view === 'run' && (runtimeTasks.hasActiveTasks ? runTaskDismissed : runTerminalTaskCount > 0);
+  const runTaskBadgeCount = runtimeTasks.hasActiveTasks
+    ? runtimeTasks.activeCount
+    : runTerminalTaskCount;
 
   return (
     <main className="app">
       <TitleBar />
       <div className="app-shell">
-        <header className="header">
-          <div className="header-top">
-            <div className="header-title">
-              <h1>Oh My Llama</h1>
-              <div className={`status ${statusClass}`}>{statusText}</div>
+        <nav className="rail" aria-label={t('nav.title')}>
+          <button
+            type="button"
+            className={`rail-btn${view === 'run' ? ' active' : ''}`}
+            title={t('nav.run')}
+            aria-label={t('nav.run')}
+            aria-current={view === 'run' ? 'page' : undefined}
+            onClick={() => setView('run')}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="m7 9 3 3-3 3M13 15h4" />
+            </svg>
+            <span className="rail-label">{t('nav.run')}</span>
+          </button>
+          <button
+            type="button"
+            className={`rail-btn${view === 'versions' ? ' active' : ''}`}
+            title={t('nav.versions')}
+            aria-label={t('nav.versions')}
+            aria-current={view === 'versions' ? 'page' : undefined}
+            onClick={openVersionsView}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="20"
+              height="20"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden
+            >
+              <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z" />
+              <path d="M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5" />
+            </svg>
+            <span className="rail-label">{t('nav.versions')}</span>
+          </button>
+        </nav>
+        <div className="app-main">
+          <header className="header">
+            <div className="header-top">
+              <div className="header-title">
+                <h1>Oh My Llama</h1>
+                <div className={`status ${statusClass}`}>{statusText}</div>
+              </div>
+              <div className="header-actions">
+                {showRunTaskBadge && (
+                  <RuntimeTaskBadge
+                    count={runTaskBadgeCount}
+                    onClick={() => {
+                      if (runtimeTasks.hasActiveTasks) setRunTaskDismissed(false);
+                      else openVersionsView();
+                    }}
+                  />
+                )}
+                <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
+                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="currentColor"
+                      d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
+                    />
+                  </svg>
+                </IconButton>
+              </div>
             </div>
-            <IconButton label={t('settings.title')} onClick={() => setShowSettings(true)}>
-              <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"
-                />
-              </svg>
-            </IconButton>
-          </div>
-          <ControlPanel
-            status={status}
-            config={config}
-            modelMissing={modelMissing}
-            modelSize={modelSize}
-            starting={starting}
-            stopping={stopping}
-            previewUrl={previewUrl}
-            onStart={handleStart}
-            onStop={handleStop}
-            onOpenPreview={handleOpenPreview}
-          />
-        </header>
+            <ControlPanel
+              status={status}
+              config={config}
+              runtimes={runtimesState.runtimes}
+              modelMissing={modelMissing}
+              modelSize={modelSize}
+              starting={starting}
+              stopping={stopping}
+              previewUrl={previewUrl}
+              onStart={handleStart}
+              onStop={handleStop}
+              onOpenPreview={handleOpenPreview}
+            />
+          </header>
 
-        <div className="layout">
-          <section className="column sidebar">
-            <ConfigManager
-              configs={configs}
+          {view === 'run' ? (
+            <div className="layout">
+              <section className="column sidebar">
+                <ConfigManager
+                  configs={configs}
+                  activeName={activeName}
+                  isDirty={isDirty}
+                  renameTarget={renameTarget}
+                  onSelect={requestSelect}
+                  onRestoreConfig={requestRestore}
+                  onCreateEmpty={requestCreateEmpty}
+                  onShare={shareConfig}
+                  onSaveAsNew={requestSaveAsNew}
+                  onSave={handleSave}
+                  saving={saving}
+                  onRename={requestRename}
+                  onDelete={deleteConfig}
+                  nameDialog={nameDialog}
+                  nameDialogModelName={nameDialogModelName}
+                  onNameConfirm={confirmName}
+                  onNameCancel={cancelName}
+                />
+                <RawParams
+                  config={config}
+                  registry={registry}
+                  configName={activeName}
+                  configEpoch={configEpoch}
+                  onApply={(p) => applyPlan(p)}
+                  onRestore={(cfg) => {
+                    setConfig(cfg);
+                    applyEnabled(cfg);
+                  }}
+                  showToast={showToast}
+                />
+                {/* （追加提醒弹窗已移除） */}
+                <BasicParamsPanel
+                  config={config}
+                  models={models}
+                  serverCandidates={serverCandidates}
+                  onForgetServerPath={forgetServerPath}
+                  runtimes={runtimesState.runtimes}
+                  onOpenVersions={openVersionsView}
+                  modelDirCandidates={modelDirCandidates}
+                  onForgetModelDir={forgetModelDir}
+                  onChange={setConfig}
+                />
+                <AdvancedParamsPanel
+                  config={config}
+                  adjustingAdvanced={adjustingAdvanced}
+                  availableAdvancedOptions={availableAdvancedOptions}
+                  enabledAdvancedKeys={enabledAdvancedKeys}
+                  disabledAdvancedKeys={disabledAdvancedKeys}
+                  advancedFlashAttn={advancedFlashAttn}
+                  advancedThreads={advancedThreads}
+                  advancedBatchSize={advancedBatchSize}
+                  advancedPredict={advancedPredict}
+                  onRemoveExtraArg={removeExtraArg}
+                  onUpdateExtraArg={updateExtraArg}
+                  onToggleExtraArg={toggleExtraArg}
+                  onToggleAdjust={() => setAdjustingAdvanced((value) => !value)}
+                  onAddKey={addAdvancedKey}
+                  onRemoveKey={removeAdvancedKey}
+                  onToggleDisableKey={toggleDisableKey}
+                  onClearAdvanced={clearAdvanced}
+                  onChange={setConfig}
+                  registry={registry}
+                  onAddStructuredKey={addStructuredKey}
+                  onRemoveStructuredKey={removeStructuredKey}
+                  onStructuredValueChange={setStructuredValue}
+                  onToggleDisableStructuredKey={toggleDisableStructuredKey}
+                />
+              </section>
+
+              <section className="column main log-side">
+                <MetricsPanel perf={perf} />
+                <LogPanel
+                  logs={logs}
+                  onClear={handleClearLogs}
+                  onError={(message) => showToast(message, 'error')}
+                />
+              </section>
+            </div>
+          ) : (
+            <VersionsView
+              config={config}
               activeName={activeName}
               isDirty={isDirty}
-              renameTarget={renameTarget}
-              onSelect={requestSelect}
-              onRestoreConfig={requestRestore}
-              onCreateEmpty={requestCreateEmpty}
-              onShare={shareConfig}
-              onSaveAsNew={requestSaveAsNew}
-              onSave={handleSave}
+              status={status}
+              unresponsive={unresponsive}
               saving={saving}
-              onRename={requestRename}
-              onDelete={deleteConfig}
-              nameDialog={nameDialog}
-              nameDialogModelName={nameDialogModelName}
-              onNameConfirm={confirmName}
-              onNameCancel={cancelName}
-            />
-            <RawParams
-              config={config}
-              registry={registry}
-              configName={activeName}
-              configEpoch={configEpoch}
-              onApply={(p) => applyPlan(p)}
-              onRestore={(cfg) => {
-                setConfig(cfg);
-                applyEnabled(cfg);
-              }}
+              runtimesState={runtimesState}
+              runtimeTasks={runtimeTasks}
+              updateChecksState={updateChecksState}
+              exitPromptOpen={runtimeExitPromptOpen}
+              closePromptOpen={closePromptOpen}
+              onApply={applyRuntime}
+              onConfigsMigrated={reloadConfigsAfterMigrate}
+              onGoRun={() => setView('run')}
               showToast={showToast}
             />
-            {/* （追加提醒弹窗已移除） */}
-            <BasicParamsPanel
-              config={config}
-              models={models}
-              serverCandidates={serverCandidates}
-              onForgetServerPath={forgetServerPath}
-              modelDirCandidates={modelDirCandidates}
-              onForgetModelDir={forgetModelDir}
-              onChange={setConfig}
-            />
-            <AdvancedParamsPanel
-              config={config}
-              adjustingAdvanced={adjustingAdvanced}
-              availableAdvancedOptions={availableAdvancedOptions}
-              enabledAdvancedKeys={enabledAdvancedKeys}
-              disabledAdvancedKeys={disabledAdvancedKeys}
-              advancedFlashAttn={advancedFlashAttn}
-              advancedThreads={advancedThreads}
-              advancedBatchSize={advancedBatchSize}
-              advancedPredict={advancedPredict}
-              onRemoveExtraArg={removeExtraArg}
-              onUpdateExtraArg={updateExtraArg}
-              onToggleExtraArg={toggleExtraArg}
-              onToggleAdjust={() => setAdjustingAdvanced((value) => !value)}
-              onAddKey={addAdvancedKey}
-              onRemoveKey={removeAdvancedKey}
-              onToggleDisableKey={toggleDisableKey}
-              onClearAdvanced={clearAdvanced}
-              onChange={setConfig}
-              registry={registry}
-              onAddStructuredKey={addStructuredKey}
-              onRemoveStructuredKey={removeStructuredKey}
-              onStructuredValueChange={setStructuredValue}
-              onToggleDisableStructuredKey={toggleDisableStructuredKey}
-            />
-          </section>
+          )}
 
-          <section className="column main log-side">
-            <MetricsPanel perf={perf} />
-            <LogPanel logs={logs} onClear={handleClearLogs} onError={showToast} />
-          </section>
+          {error && <div className="error-banner">{error}</div>}
         </div>
-
-        {error && <div className="error-banner">{error}</div>}
       </div>
-      {toast && <Toast key={toast.id} message={toast.message} onDismiss={dismissToast} />}
+      <RuntimeTaskBar
+        view={view}
+        tasks={runtimeTasks.tasks}
+        activeTask={runtimeTasks.activeTask}
+        queuedCount={runtimeTasks.queuedCount}
+        hasActiveTasks={runtimeTasks.hasActiveTasks}
+        runDismissed={runTaskDismissed}
+        onDismissRun={() => setRunTaskDismissed(true)}
+        onOpenVersions={openVersionsView}
+        onCancelTask={(id) => void runtimeTasks.cancelTask(id)}
+        onRetryTask={runtimeTasks.retryTask}
+        onRemoveTask={runtimeTasks.removeTask}
+        onClearFailed={runtimeTasks.clearFailed}
+      />
+      {toast && (
+        <Toast key={toast.id} message={toast.message} tone={toast.tone} onDismiss={dismissToast} />
+      )}
       <SettingsDialog
         open={showSettings}
         onClose={() => setShowSettings(false)}
@@ -597,6 +818,16 @@ export default function App() {
         open={closePromptOpen}
         onDecide={resolveClosePrompt}
         onCancel={() => setClosePromptOpen(false)}
+      />
+      <ConfirmDialog
+        open={runtimeExitPromptOpen}
+        title={t('runtimeTasks.exitTitle')}
+        message={t('runtimeTasks.exitBody')}
+        confirmText={t('runtimeTasks.exitConfirm')}
+        cancelText={t('runtimeTasks.exitCancel')}
+        danger
+        onConfirm={resolveRuntimeExitPrompt}
+        onCancel={() => setRuntimeExitPromptOpen(false)}
       />
       <KeepAwakeCustomDialog
         open={keepAwakeCustomOpen}

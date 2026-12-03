@@ -1,11 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useI18n } from '../i18n';
+import { pathKey } from '../lib/runtimeUtils';
 import type { PathCandidate } from '../types';
 
 interface DialogFilter {
   name: string;
   extensions: string[];
+}
+
+export interface PathSuggestion extends PathCandidate {
+  label?: string;
+  badge?: string;
+  removable?: boolean;
 }
 
 interface Props {
@@ -16,29 +23,31 @@ interface Props {
   directory?: boolean;
   hint?: string;
   hintTone?: 'default' | 'error';
-  // 传入即变成「输入 + 候选」组合框：候选由上层给（llama-server 路径 / 模型目录，
-  // 两者共用后端同一套路径历史机制），点击回填。
-  suggestions?: PathCandidate[];
-  // 「从历史中忘掉」一条：仅对仍能被忘掉的路径显示 ×（被命名配置引用的条目不在此列）。
+  // 传入即变成「输入 + 候选」组合框：候选由上层给（已登记版本 + 路径历史），点击回填。
+  suggestions?: PathSuggestion[];
+  // 「从历史中忘掉」一条：仅对仍能被忘掉的历史路径显示 ×。
   onRemoveSuggestion?: (value: string) => void;
-  // 传入则在「浏览」按钮右侧再渲染一个「打开」按钮：点击行为由上层定义
-  //（通常用系统文件管理器打开当前路径）。仅对目录类字段有意义；路径为空时按钮禁用。
+  // 传入则在「浏览」按钮右侧再渲染一个「打开」按钮：路径为空时禁用。
   onOpen?: () => void;
-}
-
-// Windows 路径大小写不敏感且 / 与 \ 常混用（手填 \ 、一键传参回填 /），判重必须走同一套
-// 归一化（与后端 lib.rs::path_key 同构），否则候选里会出现「看着一样其实两行」。
-function pathKey(path: string): string {
-  return path.trim().replace(/\\/g, '/').toLowerCase();
+  // 传入则在「浏览」按钮右侧渲染额外快捷按钮（如跳转「版本管理」）。
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 // 按已输入内容做子串过滤，并排除与当前值指向同一文件的那条。
-// 空输入不过滤：直接给出全部候选（后端已按「最近使用优先」排好序）。
-function filterCandidates(suggestions: PathCandidate[], query: string): PathCandidate[] {
+// 空输入不过滤：直接给出全部候选。
+function filterCandidates(suggestions: PathSuggestion[], query: string): PathSuggestion[] {
   const typed = pathKey(query);
+  const typedRaw = query.trim().toLowerCase();
   return suggestions.filter((item) => {
     const key = pathKey(item.path);
-    return key !== typed && (typed === '' || key.includes(typed));
+    if (key === typed) return false;
+    if (typed === '') return true;
+    return (
+      key.includes(typed) ||
+      (item.label?.toLowerCase().includes(typedRaw) ?? false) ||
+      (item.badge?.toLowerCase().includes(typedRaw) ?? false)
+    );
   });
 }
 
@@ -56,6 +65,8 @@ export function PathField({
   suggestions,
   onRemoveSuggestion,
   onOpen,
+  actionLabel,
+  onAction,
 }: Props) {
   const { t } = useI18n();
   const [showList, setShowList] = useState(false);
@@ -106,22 +117,37 @@ export function PathField({
             {t('common.open')}
           </button>
         )}
+        {actionLabel && onAction && (
+          <button type="button" className="browse-btn" onClick={onAction}>
+            {actionLabel}
+          </button>
+        )}
         {showList && candidates.length > 0 && (
           <ul className="path-suggest">
             {candidates.map((item) => (
               <li key={item.path} className="path-suggest-item">
                 <button
                   type="button"
-                  className="path-suggest-text"
+                  className={`path-suggest-text${item.label ? ' path-suggest-text--rich' : ''}`}
                   title={item.path}
                   onClick={() => {
                     onChange(item.path);
                     setShowList(false);
                   }}
                 >
-                  {item.path}
+                  {item.label ? (
+                    <>
+                      <span className="path-suggest-head">
+                        <span className="path-suggest-label">{item.label}</span>
+                        {item.badge && <span className="path-suggest-badge">{item.badge}</span>}
+                      </span>
+                      <span className="path-suggest-sub">{item.path}</span>
+                    </>
+                  ) : (
+                    item.path
+                  )}
                 </button>
-                {onRemoveSuggestion && !item.used_by_config && (
+                {onRemoveSuggestion && item.removable !== false && !item.used_by_config && (
                   <button
                     type="button"
                     className="path-suggest-remove"

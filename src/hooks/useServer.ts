@@ -18,6 +18,7 @@ import {
 } from '../lib/advanced';
 import { listenGuarded } from '../lib/listenGuarded';
 import { useI18n } from '../i18n';
+import type { ToastTone } from '../components/Toast';
 import { useWindowHidden } from './useWindowHidden';
 
 function useInterval(callback: () => void, delay: number | null) {
@@ -77,7 +78,8 @@ function sameStatus(a: ServerStatus | null, b: ServerStatus): boolean {
     a.pid === b.pid &&
     a.port === b.port &&
     a.host === b.host &&
-    a.url === b.url
+    a.url === b.url &&
+    a.exe_path === b.exe_path
   );
 }
 
@@ -107,13 +109,13 @@ export function useServer() {
   // 轻量提示（保存成功 / 复制成功等）：固定底部居中，倒计时走完或用户手动关闭后消失。
   // 计时交给 Toast 组件（由进度条动画驱动），此处只存消息 + 用于重挂载重置动画的序号，
   // 避免每帧更新进度导致整个 App 重渲染。
-  const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
+  const [toast, setToast] = useState<{ id: number; message: string; tone: ToastTone } | null>(null);
   const toastSeq = useRef(0);
-  const showToast = (message: string) => {
+  const showToast = useCallback((message: string, tone: ToastTone = 'success') => {
     toastSeq.current += 1;
-    setToast({ id: toastSeq.current, message });
-  };
-  const dismissToast = () => setToast(null);
+    setToast({ id: toastSeq.current, message, tone });
+  }, []);
+  const dismissToast = useCallback(() => setToast(null), []);
   const [starting, setStarting] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [advancedEnabled, setAdvancedEnabled] =
@@ -793,7 +795,7 @@ export function useServer() {
       // 代价：后端报错为中文原文，英文界面下 toast 显示中文——优于一律笼统「启动失败」。
       const message =
         typeof err === 'string' ? err : err instanceof Error ? err.message : t('err.startFallback');
-      showToast(message);
+      showToast(message, 'error');
       console.error(err);
     } finally {
       setStarting(false);
@@ -1001,6 +1003,56 @@ export function useServer() {
     });
   };
 
+  // 版本页「应用并保存」：更新 live 配置的 llama_server_path 并直接写入当前命名配置。
+  const saveRuntimeToActive = async (exePath: string) => {
+    const current = configRef.current;
+    const name = activeRef.current;
+    if (!current || name === 'default') return;
+    const next = { ...current, llama_server_path: exePath };
+    setSaving(true);
+    try {
+      await invoke('save_named_config', { name, config: next });
+      configsRef.current = { ...configsRef.current, [name]: next };
+      setConfigs(configsRef.current);
+      setConfig(next);
+      void refreshServerCandidates();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // 批量迁移占用配置后从磁盘重读命名配置库：干净态整份对齐；脏态仅同步受影响配置的 exe 路径，
+  // 避免覆盖用户当前尚未保存的其他编辑项。
+  const reloadConfigsAfterMigrate = async (updatedNames: string[], newExePath: string) => {
+    const prevActive = activeRef.current;
+    const prevBaseline =
+      prevActive === 'default' ? defaultRef.current : configsRef.current[prevActive];
+    const wasDirty =
+      !!configRef.current &&
+      !!prevBaseline &&
+      JSON.stringify(configRef.current) !== JSON.stringify(prevBaseline);
+
+    const state = await invoke<ConfigsState>('get_configs_state');
+    const def = state.default;
+    defaultRef.current = def;
+    setDefaultConfig(def);
+    configsRef.current = state.configs;
+    setConfigs(state.configs);
+    const active =
+      state.active === 'default' || state.configs[state.active] ? state.active : 'default';
+    activeRef.current = active;
+    setActiveName(active);
+    const base = active === 'default' ? def : (state.configs[active] ?? def);
+    if (!wasDirty) {
+      setConfig({ ...def, ...base });
+      applyEnabled(base);
+      setConfigEpoch((value) => value + 1);
+    } else if (updatedNames.includes(active)) {
+      setConfig((current) => (current ? { ...current, llama_server_path: newExePath } : current));
+    }
+    void refreshServerCandidates();
+  };
+
   const isDefault = activeName === 'default';
 
   // 脏数据检测：当前 live 配置（config）与「已落盘基线」是否不同。
@@ -1064,6 +1116,8 @@ export function useServer() {
     setAdvancedEnabled,
     setAdjustingAdvanced,
     handleSave,
+    saveRuntimeToActive,
+    reloadConfigsAfterMigrate,
     handleStart,
     handleStop,
     handleOpenPreview,
