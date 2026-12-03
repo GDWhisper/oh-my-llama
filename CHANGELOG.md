@@ -4,6 +4,27 @@
 
 > 本文件为**详细改动历史**（含涉及的文件与实现机制）；GitHub Release 页面为对应版本的**总结性**说明。
 
+## [0.3.0] - 2026-12-03
+
+### 新增功能
+- **llama.cpp 版本管理（一级导航「版本」页）**：新增 `src-tauri/src/runtimes.rs`。登记表 `%APPDATA%/OhMyLlama/runtimes.json` 为唯一真源，所有读-改-写经 `RUNTIME_STORE_LOCK` 串行化并以同目录临时文件原子替换；`schema` 与逐字段 `#[serde(default)]` 兼容旧条目，文件损坏或为空时拒绝覆盖以防清单丢失。条目身份 = 目录 + 启动程序，版本号仅作展示字段（fork 可能不提供 `--version`）；`managed` 标记本应用下载解压的目录，引用型条目只登记、不向目录写任何文件、卸载也不删磁盘文件。启动程序扫描规则为 `llama-serve` / `llama-server` / `server`（含 `.exe`、大小写不敏感，最多 2 层子目录，跳过 `.git` / `target` / `node_modules` 等目录）；`probe_version` 带 5 秒硬超时与每路流 64KB 输出上限，解析新格式 `version: 1.1.0-dev (build 12939, commit xxx)` 时提取构建号与 commit、旧格式行为不变，并以 DLL 名与路径片段推断加速后端；启动程序路径以相对版本目录的形式存储，目录移动后可在编辑弹窗重新定位。命令集：`list_runtimes` / `detect_runtime_dir` / `add_runtime` / `update_runtime` / `set_runtime_kind` / `get_runtime_disk_usage` / `remove_runtime` / `probe_runtime` / `probe_runtime_exe`，另有 `src-tauri/src/lib.rs` 的 `migrate_runtime_configs` 批量改写引用旧版本的命名配置；移除前校验配置引用与运行中进程，被占用时提供迁移入口，托管条目可勾选删除目录。
+- **版本页前端**：新建 `src/components/VersionsView.tsx`（卡片列表、按名称/家族/后端/build 搜索、全部/官方/分支/自定义筛选、当前配置标记、应用与应用并保存、检测版本、移除/卸载/迁移/磁盘占用/打开目录/查看发布页）与配套 `KindBadge.tsx`（分类徽标）、`RuntimeDialog.tsx`（登记/编辑/重新定位/更新源与通道）、`RuntimeAssetChoiceDialog.tsx`（更新选包）。`src/hooks/useRuntimes.ts` 挂在 `src/App.tsx` 顶层，运行页与版本页共用同一份实时数据，切页无闪烁且增删改立即同步；`src/lib/runtimeUtils.ts` 集中提供 `pathKey`（与后端同构）、`formatBuildLabel`、`formatBytes` 等格式化逻辑。
+- **内置来源下载安装**：新增 `src-tauri/src/sources.rs`，内置官方 `ggml-org/llama.cpp`、BeeLlama、ROCm、ik_llama.cpp 与任意 `owner/repo` 自定义来源；只读 GitHub Releases（内存缓存 600 秒并分页），按当前平台/架构过滤资产并解析后端标签。推荐后端经 `src-tauri/src/metrics.rs` 新增的 `nvidia_gpu_names()`（NVML）与 Windows 显示适配器注册表识别，覆盖 CUDA / Vulkan / ROCm / SYCL / CPU。安装命令 `install_runtime` 只允许下载该 release `assets` 中列出的资产、URL 必须落在对应仓库的 `/releases/download/` 下（前端传资产名不传 URL），校验 `Content-Length`，解压上限为单文件 4GiB / 总量 8GiB / 8192 条，失败或中断清理临时目录，同一时间只允许一个安装任务，支持取消；CUDA 包自动附带下载 cudart 运行时。前端 `src/components/SourceDialog.tsx` 负责来源/release/资产/安装位置选择，默认落点 `%LOCALAPPDATA%/OhMyLlama/runtimes/<资产名>/`；`src/hooks/useRuntimeTasks.ts` + `src/components/RuntimeTaskBar.tsx` 维护下载队列、进度、取消与重试，退出时若有任务经 `runtime-task-exit-prompt` 让用户确认。
+- **版本更新检查与一键原地更新**：每个版本持久化 `stable` / `prerelease` 更新通道；`check_runtime_update` 按通道筛选 Release，做 SemVer 比较、404 语义处理、90 秒截止与分页上限，并按仓库并发去重防止重复分页。`src/hooks/useRuntimeUpdateChecks.ts` 挂在 `App.tsx` 顶层，切换页面不丢已查结果。`update_runtime_version` 采用原地覆盖：先以 `StageOnly` 下载解压并自检启动程序，再覆盖版本目录中的同名文件，目录名与启动程序路径保持不变、用户自放文件不被动；覆盖前校验启动程序确在版本目录内，覆盖失败自动还原，备份清单与 journal 支持崩溃恢复（按 `registered` 标记与清单 tag 判断是否回退，幂等可重试），手动登记条目更新后保留自定义名称，下载期间登记信息变化则中止更新。选包由 `list_runtime_update_assets` + `RuntimeAssetChoiceDialog.tsx` 承担：能从已装 DLL（`cudart64_N` / `cublas64_N` / `cublasLt64_N`）或登记后端唯一确定时自动选，同大类多候选或缺少身份线索时列出候选交用户选择，并给当前已装版本标「当前版本」徽标、默认选中。
+- **GitHub 认证**：`src-tauri/src/lib.rs` 的 `AppSettings` 新增 `github_auth_mode` / `github_auto_authorize_gh` / `github_token`（均 `#[serde(default)]`，旧 `settings.json` 回落匿名）。`sources.rs` 新增 `get_github_auth_status` / `authorize_gh_cli` / `set_github_auto_authorize` / `ensure_github_auto_auth` / `save_github_token` / `clear_github_auth` / `check_github_auth`：gh CLI token 仅在进程内存缓存、绝不落盘（`GH_CLI_TOKEN_CACHE` + `GH_CACHE_EPOCH` 防止清除后旧 token 回写），手动 PAT 写入 settings；进入版本页可按需自动复用授权并显示配额与认证状态。`src/components/GithubAuthPanel.tsx` 同时嵌入设置浮窗新增的「GitHub 认证」分组（`SettingsDialog.tsx`）与下载弹窗（紧凑模式）。
+
+### 功能优化
+- **运行页版本联动**：`src/components/BasicParamsPanel.tsx` 把已登记版本合并进启动程序路径候选（按 `pathKey` 去重、显示版本名与「已登记 · 后端」徽标、不可从历史遗忘），新增「管理版本」快捷入口与路径为空引导；`src/components/ControlPanel.tsx` 的当前版本行改为显示登记名称、分类徽标与「家族 · 构建号 · 后端」，运行中版本与当前配置不一致时提示重启；`src/components/PathField.tsx` 的候选支持自定义 `label` / `badge` 并按这些字段搜索；`src/components/ConfirmDialog.tsx` 支持忙碌锁定，移除/卸载确认期间不可重复提交；`src/lib/runtimeUpdate.ts` 把后端 `runtime_update:<code>` 错误映射为本地化文案。
+- **版本页维护能力**：支持切换分类（官方/分支/自定义，首次读取旧清单时按路径中的 `llama` / `llama.cpp` 目录段自动归类一次，改过后不再自动改）、查看磁盘占用、打开目录、查看发布页/更新源信息；被多个配置引用时可批量迁移到目标版本；`src/App.tsx` 新增「运行 / 版本」一级视图切换，切页时服务状态轮询与日志接收不中断。
+- **退出与应用生命周期**：`src-tauri/src/lib.rs` 新增 `request_app_exit`，有下载/更新任务时先取消并清空队列、经前端确认后再退出；`resolve_close_choice` 支持强制退出；启动时 `sources::recover_interrupted_install()` 清理上次中断留下的安装状态。
+- **配套类型与样式**：`src/types.ts` 同步 Runtime / Source / GitHub 认证类型；`src/i18n/messages.ts` 补齐 `versions.*` / `source.*` / `runtimeDialog.*` / `runtimeTasks.*` / `githubAuth.*` 中英双键；`src/App.css` 新增版本页、卡片、弹窗、任务栏与候选徽标样式。
+
+### Bug 修复
+- **新版 llama.cpp `--version` 输出显示错误**：旧解析把 `version: 1.1.0-dev (build 12939, commit xxx)` 中的语义化版本当构建号、整段括号当 commit，卡片显示 `1.1.0-dev`；`parse_version_line` 识别括号内 `build NNNN` 时取构建号为 build 并单独提取 commit（兼容 `build:` 键与括号内冒号变体、无 commit 情形），卡片/编辑弹窗/搜索统一用 `formatBuildLabel` 给纯数字构建号补 `b` 前缀，更新检查的构建号比较恢复正常。
+- **切换页面后更新检查结果丢失**：检查结果与在途请求状态原放在 `VersionsView` 本地，组件卸载即清空并作废在途检查；提升为 `useRuntimeUpdateChecks` 挂 `App.tsx` 顶层，切页保留结果、在途检查仍会写入，通道/epoch 守卫保留，编辑/移除/探测/保存后显式作废并清结果。
+- **一键更新可能静默选错安装包**：手动登记版本只有笼统「CUDA」后端时，自动选包会落到硬件推荐，可能把 CUDA 13 覆盖成列表靠前的 12.4 且来源记录被写死；`select_update_asset` 改为三态（能唯一确定才自动选；同大类多候选或无线索时返回 `needs_asset_choice` 并列出候选），新增选包对话框，并从已装目录的 CUDA DLL 探测主版本以标记、默认选中当前版本，登记带小版本时精确匹配、主版本冲突时不猜。
+- **移除确认与已装目录匹配**：移除/卸载确认期间锁定忙碌按钮，避免重复提交；已安装目录名改为精确匹配，避免同名前缀误判。
+
 ## [0.2.17] - 2026-11-15
 
 ### 新增功能
